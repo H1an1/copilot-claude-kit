@@ -444,6 +444,10 @@ function geminiSchema(s) {
   if (Array.isArray(s)) return s.map(geminiSchema);
   if (!s || typeof s !== "object") return s;
   const o = {};
+  // Copilot rejects an object schema without "properties" (Antigravity sends
+  // parameters:{type:"OBJECT"} for no-argument tools).
+  if (typeof s.type === "string" && s.type.toLowerCase() === "object" && !s.properties &&
+      !s.anyOf && !s.oneOf && !s.allOf && s.additionalProperties === undefined) o.properties = {};
   for (const [k, v] of Object.entries(s)) {
     if (k === "$schema") continue;
     if (k === "type" && typeof v === "string") o.type = v.toLowerCase();

@@ -456,6 +456,7 @@ test('generateContent translates system, tools, tool turns (agy role=model resul
   assert.deepEqual(j.messages[2].tool_calls,[{id:'call_1',type:'function',function:{name:'read_file',arguments:'{"Path":"/a.txt"}'}}]);
   assert.deepEqual(j.messages[3],{role:'tool',tool_call_id:'call_1',content:'hello'});
   assert.equal(j.tools[0].function.parameters.$schema,undefined);
+  assert.deepEqual(JSON.parse(JSON.stringify(h.eval('geminiSchema({type:"OBJECT"})'))),{type:'object',properties:{}});
   assert.equal(j.tools[1].function.parameters.type,'object');assert.equal(j.tools[1].function.parameters.properties.CommandLine.type,'string');
   assert.equal(j.tool_choice,'required');assert.equal(j.max_tokens,65536);assert.equal(j.temperature,0.2);
   assert.deepEqual(j.stop,['END']);assert.equal(j.reasoning_effort,'high');
