@@ -412,3 +412,117 @@ test('GPT-5.6 Terra is never silently substituted over Responses',async()=>{
   await h.post('gpt-5.6-terra','/v1/responses');
   assert.equal(JSON.parse(h.upstream.at(-1).params.body.toString()).model,'gpt-5.6-terra');
 });
+
+// --- Gemini API (Antigravity CLI / Gemini CLI) -> chat completions ----------
+const GEM_MODELS=[{id:'gpt-6-astra'},{id:'gemini-4-neon'}];
+const sse=(...chunks)=>chunks.map(c=>'data: '+JSON.stringify(c)+'\n\n').join('')+'data: [DONE]\n\n';
+const sseEvents=body=>body.split('\r\n\r\n').filter(Boolean).map(e=>JSON.parse(e.replace(/^data: /,'')));
+test('Gemini model listing shows served gemini ids; unknown ids resolve to gemini-4-neon',async()=>{
+  const h=harness([...GEM_MODELS,{id:'claude-opus-5.5'}]);
+  const list=JSON.parse((await h.get('/v1beta/models')).body);
+  assert.deepEqual(list.models.map(m=>m.name),['models/gemini-4-neon']);
+  assert.ok(list.models[0].supportedGenerationMethods.includes('streamGenerateContent'));
+  const one=JSON.parse((await h.get('/v1beta/models/gemini-3.1-pro-preview')).body);
+  assert.equal(one.name,'models/gemini-3.1-pro-preview');assert.equal(one.version,'gemini-4-neon');
+  for(const [asked,want] of [['gemini-3.1-pro-preview','gemini-4-neon'],['gemini-4-neon-high','gemini-4-neon'],['models/gemini-4-neon','gemini-4-neon']])
+    assert.equal(h.eval(`geminiModel(${JSON.stringify(asked)})`),want);
+  assert.equal(h.eval('geminiModel("gemini-3.1-pro-preview", true)'),'gemini-3.1-pro-preview');
+});
+test('generateContent translates system, tools, tool turns (agy role=model results) and config',async()=>{
+  const h=harness(GEM_MODELS);
+  h.state.reply=()=>({status:200,data:JSON.stringify({id:'r1',model:'gemini-4-neon',
+    choices:[{finish_reason:'tool_calls',message:{role:'assistant',content:'',reasoning_opaque:'SIG2',
+      tool_calls:[{id:'call_2',type:'function',function:{name:'run_command',arguments:'{"CommandLine":"ls"}'}}]}}],
+    usage:{prompt_tokens:10,completion_tokens:5,total_tokens:15,reasoning_tokens:3,prompt_tokens_details:{cached_tokens:4}}})});
+  const r=await h.post(undefined,'/v1beta/models/gemini-3.1-pro-preview:generateContent?key=abc',{
+    systemInstruction:{parts:[{text:'You are Antigravity.'}]},
+    contents:[
+      {role:'user',parts:[{text:'read a.txt'}]},
+      {role:'model',parts:[{text:'thinking…',thought:true},{functionCall:{id:'call_1',name:'read_file',args:{Path:'/a.txt'}},thoughtSignature:'SIG1'}]},
+      {role:'model',parts:[{functionResponse:{id:'call_1',name:'read_file',response:{output:'hello'}}}]},
+    ],
+    tools:[{functionDeclarations:[
+      {name:'read_file',description:'Read',parametersJsonSchema:{$schema:'https://json-schema.org/draft/2020-12/schema',type:'object',properties:{Path:{type:'string'}}}},
+      {name:'run_command',parameters:{type:'OBJECT',properties:{CommandLine:{type:'STRING'}},required:['CommandLine']}}]}],
+    toolConfig:{functionCallingConfig:{mode:'ANY'}},
+    generationConfig:{maxOutputTokens:65536,temperature:0.2,stopSequences:['END'],thinkingConfig:{includeThoughts:false,thinkingLevel:'HIGH'}},
+  },{'x-goog-api-key':'abc'});
+  const up=h.upstream.at(-1);assert.equal(up.url,'/v1/chat/completions');
+  const j=JSON.parse(up.params.body.toString());
+  assert.equal(j.model,'gemini-4-neon');assert.equal(j.stream,false);
+  assert.deepEqual(j.messages.map(m=>m.role),['system','user','assistant','tool']);
+  assert.equal(j.messages[0].content,'You are Antigravity.');
+  assert.equal(j.messages[2].content,null);assert.equal(j.messages[2].reasoning_opaque,'SIG1');
+  assert.deepEqual(j.messages[2].tool_calls,[{id:'call_1',type:'function',function:{name:'read_file',arguments:'{"Path":"/a.txt"}'}}]);
+  assert.deepEqual(j.messages[3],{role:'tool',tool_call_id:'call_1',content:'hello'});
+  assert.equal(j.tools[0].function.parameters.$schema,undefined);
+  assert.equal(j.tools[1].function.parameters.type,'object');assert.equal(j.tools[1].function.parameters.properties.CommandLine.type,'string');
+  assert.equal(j.tool_choice,'required');assert.equal(j.max_tokens,65536);assert.equal(j.temperature,0.2);
+  assert.deepEqual(j.stop,['END']);assert.equal(j.reasoning_effort,'high');
+  assert.equal(r.status,200);
+  const g=JSON.parse(r.body);const c=g.candidates[0];
+  assert.equal(c.finishReason,'STOP');
+  assert.deepEqual(c.content.parts,[{functionCall:{id:'call_2',name:'run_command',args:{CommandLine:'ls'}},thoughtSignature:'SIG2'}]);
+  assert.deepEqual(g.usageMetadata,{promptTokenCount:10,candidatesTokenCount:5,totalTokenCount:15,thoughtsTokenCount:3,cachedContentTokenCount:4});
+});
+test('functionResponse without ids pairs with the previous calls by name; images become image_url',async()=>{
+  const h=harness(GEM_MODELS);
+  h.state.reply=()=>({status:200,data:JSON.stringify({choices:[{finish_reason:'stop',message:{content:'Red'}}]})});
+  await h.post(undefined,'/v1beta/models/gemini-4-neon:generateContent',{contents:[
+    {role:'user',parts:[{text:'go'}]},
+    {role:'model',parts:[{functionCall:{name:'a',args:{}}},{functionCall:{name:'b',args:{}}}]},
+    {role:'user',parts:[{functionResponse:{name:'b',response:{x:1}}},{functionResponse:{name:'a',response:{output:'A'}}}]},
+    {role:'user',parts:[{text:'colour?'},{inlineData:{mimeType:'image/png',data:'AAAA'}}]},
+  ]});
+  const j=JSON.parse(h.upstream.at(-1).params.body.toString());
+  const ids=j.messages[1].tool_calls.map(t=>t.id);
+  assert.equal(j.messages[2].tool_call_id,ids[1]);assert.equal(j.messages[2].content,'{"x":1}');
+  assert.equal(j.messages[3].tool_call_id,ids[0]);assert.equal(j.messages[3].content,'A');
+  assert.deepEqual(j.messages[4].content,[{type:'text',text:'colour?'},{type:'image_url',image_url:{url:'data:image/png;base64,AAAA'}}]);
+});
+test('streamGenerateContent?alt=sse streams text, assembles tool calls and carries the signature',async()=>{
+  const h=harness(GEM_MODELS);
+  h.state.reply=()=>({status:200,data:sse(
+    {id:'s1',choices:[{index:0,delta:{role:'assistant',reasoning_text:'hmm'}}]},
+    {choices:[{index:0,delta:{content:'Listing '}}]},
+    {choices:[{index:0,delta:{tool_calls:[{index:0,id:'call_9',type:'function',function:{name:'run_command',arguments:'{"Command'}}]}}]},
+    {choices:[{index:0,delta:{tool_calls:[{index:0,function:{arguments:'Line":"ls"}'}}],reasoning_opaque:'SIG'}}]},
+    {choices:[{index:0,finish_reason:'tool_calls',delta:{}}],usage:{prompt_tokens:7,completion_tokens:2,total_tokens:9}})});
+  const r=await h.post(undefined,'/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse',
+    {contents:[{role:'user',parts:[{text:'ls'}]}],generationConfig:{thinkingConfig:{includeThoughts:true}}});
+  assert.equal(JSON.parse(h.upstream.at(-1).params.body.toString()).stream,true);
+  const ev=sseEvents(r.body);
+  assert.deepEqual(ev[0].candidates[0].content.parts,[{text:'hmm',thought:true}]);
+  assert.deepEqual(ev[1].candidates[0].content.parts,[{text:'Listing '}]);
+  const last=ev.at(-1);
+  assert.deepEqual(last.candidates[0].content.parts,[{functionCall:{id:'call_9',name:'run_command',args:{CommandLine:'ls'}},thoughtSignature:'SIG'}]);
+  assert.equal(last.candidates[0].finishReason,'STOP');assert.equal(last.usageMetadata.totalTokenCount,9);
+  assert.equal(last.responseId,'s1');
+});
+test('streamGenerateContent without alt=sse returns a JSON array; thoughts hidden unless asked',async()=>{
+  const h=harness(GEM_MODELS);
+  h.state.reply=()=>({status:200,data:sse({choices:[{index:0,delta:{reasoning_text:'secret',content:'po'}}]},
+    {choices:[{index:0,delta:{content:'ng'},finish_reason:'length'}]})});
+  const r=await h.post(undefined,'/v1beta/models/gemini-4-neon:streamGenerateContent',{contents:[{role:'user',parts:[{text:'x'}]}]});
+  const arr=JSON.parse(r.body);assert.ok(Array.isArray(arr));
+  assert.equal(arr.map(e=>e.candidates[0].content.parts.map(p=>p.text).join('')).join(''),'pong');
+  assert.ok(!r.body.includes('secret'));assert.equal(arr.at(-1).candidates[0].finishReason,'MAX_TOKENS');
+});
+test('Gemini route: upstream errors come back in Gemini error shape; bad JSON is a 400',async()=>{
+  const h=harness(GEM_MODELS);
+  h.state.reply=()=>({status:400,data:JSON.stringify({error:{message:'model is not supported',code:'model_not_supported'}})});
+  const r=await h.post(undefined,'/v1beta/models/gemini-4-neon:generateContent',{contents:[{role:'user',parts:[{text:'x'}]}]});
+  assert.equal(r.status,400);const e=JSON.parse(r.body).error;
+  assert.equal(e.status,'INVALID_ARGUMENT');assert.match(e.message,/gemini-4-neon.*not supported/);
+  assert.equal(h.eval('isRejected("gemini-4-neon")'),true);
+  const ct=await h.post(undefined,'/v1beta/models/gemini-4-neon:countTokens',{contents:[{role:'user',parts:[{text:'abcdefgh'}]}]});
+  assert.equal(ct.status,200);assert.ok(JSON.parse(ct.body).totalTokens>0);
+});
+test('Gemini routes leave /v1/models and Messages/chat paths untouched',async()=>{
+  const h=harness(GEM_MODELS);
+  const r=await h.get('/v1/models');assert.equal(r.status,200);
+  assert.ok(JSON.parse(r.body).data.some(m=>m.id==='gemini-4-neon'));
+  await h.post('gemini-4-neon','/v1/chat/completions',{messages:[{role:'user',content:'hi'}]});
+  const up=h.upstream.at(-1);assert.equal(up.url,'/v1/chat/completions');
+  assert.equal(JSON.parse(up.params.body.toString()).model,'gemini-4-neon');
+});

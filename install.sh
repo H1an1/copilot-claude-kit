@@ -22,7 +22,9 @@
 # What it sets up:
 #   copilot-api  @ :4141   reverse-engineered Anthropic-compatible Copilot proxy
 #   normalizer   @ :4142   ~50-line shim: rewrites model ids Copilot rejects,
-#                          fixes trailing-message quirks, hides variant ids
+#                          fixes trailing-message quirks, hides variant ids;
+#                          also serves the Gemini API (/v1beta/models/...) so
+#                          Antigravity CLI (agy) can run Copilot's Gemini models
 #   watchdog     (periodic) probes :4141/:4142 every 90s and kickstarts a wedged
 #                          daemon — fixes the "works, then after sleep/reboot I
 #                          have to re-run the installer" problem automatically
@@ -121,8 +123,10 @@ write_normalizer() {
  *      /model picker only shows ids Copilot can actually serve.
  * It also adds a /responses passthrough so OpenAI-style clients (e.g. Codex)
  * can reach Copilot's native Responses API — which copilot-api doesn't proxy —
- * unlocking models (gpt-5.x) that Copilot only serves over /responses. It has
- * no dependencies and auto-discovers the live model list.
+ * unlocking models (gpt-5.x) that Copilot only serves over /responses, and a
+ * Gemini API surface (generateContent / streamGenerateContent) translated to
+ * chat completions, so Antigravity CLI and Gemini CLI can run Copilot's Gemini
+ * models. It has no dependencies and auto-discovers the live model list.
  */
 const http = require("http");
 const fs = require("fs");
@@ -406,6 +410,241 @@ function normalize(model, exact = false) {
   return familyDefault("opus") || base;
 }
 
+// --- Gemini API <-> chat completions translation (Antigravity CLI) ---------
+// agy and Gemini CLI send Google's generateContent format to
+// GOOGLE_GEMINI_BASE_URL. Copilot serves Gemini over chat completions only.
+// Ids agy asks for that Copilot doesn't serve (its built-in planner id
+// gemini-3.1-pro-preview, -high/-low picker variants, older names) map to the
+// account's Gemini model: GEMINI_DEFAULT when served, else the newest gemini-*.
+const GEMINI_DEFAULT = "gemini-4-neon";
+const GEMINI_POST_RE = /^\/(?:v1beta|v1)\/models\/([^/:?]+):(generateContent|streamGenerateContent|countTokens)(?:\?|$)/;
+const GEMINI_MODELS_RE = /^\/v1beta\/models(?:\/([^/:?]+))?\/?(?:\?|$)/;
+function geminiModel(id, exact) {
+  id = String(id || "").replace(/^models\//, "");
+  if (exact || served(id)) return id;
+  const base = id.replace(/-(?:minimal|low|medium|high|xhigh|max)$/, "");
+  if (served(base)) return base;
+  if (supported.size === 0) return /^gemini-/.test(base) ? base : GEMINI_DEFAULT;
+  if (served(GEMINI_DEFAULT)) return GEMINI_DEFAULT;
+  const g = [...supported].filter((x) => /^gemini-/.test(x) && !VARIANT_RE.test(x) && !isRejected(x)).sort();
+  return g.length ? g[g.length - 1] : id;
+}
+const GEMINI_STATUS = { 400: "INVALID_ARGUMENT", 401: "UNAUTHENTICATED", 403: "PERMISSION_DENIED",
+  404: "NOT_FOUND", 429: "RESOURCE_EXHAUSTED", 499: "CANCELLED", 503: "UNAVAILABLE", 504: "DEADLINE_EXCEEDED" };
+function geminiError(res, code, message) {
+  console.error(`[gemini] ${code} ${message}`);
+  if (res.writableEnded || res.destroyed) return;
+  if (res.headersSent) { res.destroy(); return; }
+  res.writeHead(code, { "content-type": "application/json" });
+  res.end(JSON.stringify({ error: { code, message, status: GEMINI_STATUS[code] || "INTERNAL" } }));
+}
+// Gemini Schema uses upper-case OpenAPI types (STRING, OBJECT); JSON Schema
+// wants lower-case. "$schema" is dropped: Copilot doesn't need it.
+function geminiSchema(s) {
+  if (Array.isArray(s)) return s.map(geminiSchema);
+  if (!s || typeof s !== "object") return s;
+  const o = {};
+  for (const [k, v] of Object.entries(s)) {
+    if (k === "$schema") continue;
+    if (k === "type" && typeof v === "string") o.type = v.toLowerCase();
+    else if (k === "properties" && v && typeof v === "object") {
+      o.properties = {};
+      for (const [p, ps] of Object.entries(v)) o.properties[p] = geminiSchema(ps);
+    } else o[k] = (typeof v === "object") ? geminiSchema(v) : v;
+  }
+  return o;
+}
+const geminiText = (parts) => (parts || []).filter((p) => typeof p.text === "string" && !p.thought).map((p) => p.text).join("");
+function geminiMedia(p) {
+  const d = p.inlineData || p.inline_data;
+  if (d && d.data) {
+    const mime = d.mimeType || d.mime_type || "application/octet-stream";
+    if (/^image\//.test(mime)) return { type: "image_url", image_url: { url: `data:${mime};base64,${d.data}` } };
+    return { type: "text", text: `[attached ${mime} omitted: Copilot chat accepts images only]` };
+  }
+  const f = p.fileData || p.file_data;
+  if (f && f.fileUri) {
+    const mime = f.mimeType || "";
+    if (/^image\//.test(mime) || /^https?:/.test(f.fileUri)) return { type: "image_url", image_url: { url: f.fileUri } };
+    return { type: "text", text: `[file ${f.fileUri}]` };
+  }
+  return null;
+}
+function geminiToChat(g, model, stream) {
+  const messages = [];
+  const sys = g.systemInstruction || g.system_instruction;
+  if (sys) {
+    const t = typeof sys === "string" ? sys : geminiText(sys.parts);
+    if (t) messages.push({ role: "system", content: t });
+  }
+  let pending = [];          // tool_call ids of the previous model turn, unanswered
+  let seq = 0;
+  (g.contents || []).forEach((c, turn) => {
+    const parts = Array.isArray(c.parts) ? c.parts : [];
+    // agy sends tool results as functionResponse parts under role "model", so
+    // the part type, not the role, decides what a turn is.
+    const isResult = parts.some((p) => p.functionResponse || p.function_response);
+    if (c.role === "model" && !isResult) {
+      const m = { role: "assistant", content: geminiText(parts) || null };
+      const calls = [];
+      let sig = null;
+      for (const p of parts) {
+        if (p.thoughtSignature && !sig) sig = p.thoughtSignature;
+        const fc = p.functionCall || p.function_call;
+        if (fc) calls.push({ id: fc.id || `call_g${turn}_${seq++}`, type: "function",
+          function: { name: fc.name, arguments: JSON.stringify(fc.args || {}) } });
+      }
+      if (calls.length) m.tool_calls = calls;
+      if (sig) m.reasoning_opaque = sig;
+      if (m.content === null && !calls.length) return;   // thought-only turn
+      messages.push(m);
+      pending = calls.map((x) => ({ id: x.id, name: x.function.name }));
+      return;
+    }
+    // user / function / tool turns: tool results first (they must follow the
+    // assistant tool_calls), then any text or media as a user message.
+    const content = [];
+    for (const p of parts) {
+      const fr = p.functionResponse || p.function_response;
+      if (fr) {
+        let idx = fr.id ? pending.findIndex((x) => x.id === fr.id) : -1;
+        if (idx < 0) idx = pending.findIndex((x) => x.name === fr.name);
+        const id = idx >= 0 ? pending.splice(idx, 1)[0].id : (fr.id || `call_g${turn}_${seq++}`);
+        const r = fr.response;
+        let out = r;
+        if (r && typeof r === "object" && Object.keys(r).length === 1 && typeof (r.output ?? r.content ?? r.result) === "string") out = r.output ?? r.content ?? r.result;
+        messages.push({ role: "tool", tool_call_id: id, content: typeof out === "string" ? out : JSON.stringify(out ?? {}) });
+        continue;
+      }
+      if (typeof p.text === "string" && !p.thought) { content.push({ type: "text", text: p.text }); continue; }
+      const media = geminiMedia(p);
+      if (media) content.push(media);
+    }
+    if (content.length) {
+      messages.push({ role: "user", content: content.every((x) => x.type === "text")
+        ? content.map((x) => x.text).join("\n") : content });
+    }
+  });
+  // Copilot rejects a conversation that ends on an assistant turn (prefill).
+  while (messages.length > 1 && messages[messages.length - 1].role === "assistant") messages.pop();
+  const j = { model, messages, stream: !!stream };
+  const fns = [];
+  for (const t of g.tools || []) {
+    for (const f of t.functionDeclarations || t.function_declarations || []) {
+      const params = f.parametersJsonSchema || f.parameters_json_schema || f.parameters;
+      fns.push({ type: "function", function: { name: f.name, description: f.description || "",
+        parameters: params ? geminiSchema(params) : { type: "object", properties: {} } } });
+    }
+  }
+  if (fns.length) j.tools = fns;
+  const fcc = (g.toolConfig || g.tool_config || {}).functionCallingConfig;
+  if (fcc && fns.length) {
+    const mode = String(fcc.mode || "").toUpperCase();
+    const allowed = fcc.allowedFunctionNames || [];
+    if (mode === "NONE") j.tool_choice = "none";
+    else if (mode === "ANY") j.tool_choice = allowed.length === 1 ? { type: "function", function: { name: allowed[0] } } : "required";
+    else if (mode === "AUTO") j.tool_choice = "auto";
+  }
+  const gc = g.generationConfig || g.generation_config || {};
+  if (typeof gc.temperature === "number") j.temperature = gc.temperature;
+  if (typeof gc.topP === "number") j.top_p = gc.topP;
+  if (typeof gc.maxOutputTokens === "number") j.max_tokens = gc.maxOutputTokens;
+  if (Array.isArray(gc.stopSequences) && gc.stopSequences.length) j.stop = gc.stopSequences;
+  if (typeof gc.presencePenalty === "number") j.presence_penalty = gc.presencePenalty;
+  if (typeof gc.frequencyPenalty === "number") j.frequency_penalty = gc.frequencyPenalty;
+  if (typeof gc.seed === "number") j.seed = gc.seed;
+  const schema = gc.responseJsonSchema || gc.responseSchema;
+  if (schema) j.response_format = { type: "json_schema", json_schema: { name: "response", schema: geminiSchema(schema) } };
+  else if (gc.responseMimeType === "application/json") j.response_format = { type: "json_object" };
+  const tc = gc.thinkingConfig || {};
+  const lvl = String(tc.thinkingLevel || "").toLowerCase();
+  if (["low", "medium", "high"].includes(lvl)) j.reasoning_effort = lvl;
+  else if (lvl === "minimal") j.reasoning_effort = "low";
+  return j;
+}
+const GEMINI_FINISH = { stop: "STOP", length: "MAX_TOKENS", tool_calls: "STOP", function_call: "STOP", content_filter: "SAFETY" };
+function geminiUsage(u) {
+  if (!u) return undefined;
+  const out = { promptTokenCount: u.prompt_tokens || 0, candidatesTokenCount: u.completion_tokens || 0,
+    totalTokenCount: u.total_tokens || ((u.prompt_tokens || 0) + (u.completion_tokens || 0)) };
+  const think = u.reasoning_tokens ?? (u.completion_tokens_details || {}).reasoning_tokens;
+  if (think) out.thoughtsTokenCount = think;
+  const cached = (u.prompt_tokens_details || {}).cached_tokens;
+  if (cached) out.cachedContentTokenCount = cached;
+  return out;
+}
+function geminiArgs(s) {
+  if (s && typeof s === "object") return s;
+  try { return s ? JSON.parse(s) : {}; } catch { return { _raw: String(s) }; }
+}
+// reasoning_opaque is Copilot's carrier for Gemini's thought signature: hand
+// it to the client as thoughtSignature on the first functionCall part (or the
+// last part), and geminiToChat sends it back on the next turn.
+function geminiParts(text, thought, calls, sig) {
+  const parts = [];
+  if (thought) parts.push({ text: thought, thought: true });
+  if (text) parts.push({ text });
+  for (const c of calls) parts.push({ functionCall: { id: c.id, name: c.name, args: geminiArgs(c.args) } });
+  if (sig) {
+    const target = parts.find((p) => p.functionCall) || parts[parts.length - 1];
+    if (target) target.thoughtSignature = sig; else parts.push({ text: "", thoughtSignature: sig });
+  }
+  return parts;
+}
+function chatToGemini(r, model, thoughts) {
+  const ch = (r.choices || [])[0] || {};
+  const m = ch.message || {};
+  const calls = (m.tool_calls || []).map((t) => ({ id: t.id, name: t.function && t.function.name, args: t.function && t.function.arguments }));
+  const parts = geminiParts(typeof m.content === "string" ? m.content : "", thoughts ? m.reasoning_text || "" : "", calls, m.reasoning_opaque);
+  return {
+    candidates: [{ content: { role: "model", parts: parts.length ? parts : [{ text: "" }] },
+      finishReason: GEMINI_FINISH[ch.finish_reason] || (ch.finish_reason ? "OTHER" : "STOP"), index: 0 }],
+    usageMetadata: geminiUsage(r.usage), modelVersion: r.model || model, responseId: r.id,
+  };
+}
+// Thought summaries (reasoning_text) go out as thought:true parts when the
+// client set thinkingConfig.includeThoughts. Streaming: text and thoughts go out as they arrive; tool calls are
+// accumulated (arguments may arrive in pieces) and sent whole with the finish.
+function geminiStream(model, thoughts) {
+  const calls = new Map();
+  let sig = null, finish = null, usage = null, id = null, done = false;
+  const wrap = (parts, extra) => ({ candidates: [{ content: { role: "model", parts }, index: 0, ...(extra || {}) }],
+    modelVersion: model, ...(id ? { responseId: id } : {}) });
+  return {
+    chunk(c) {
+      if (c.id) id = c.id;
+      if (c.usage) usage = c.usage;
+      const ch = (c.choices || [])[0];
+      if (!ch) return null;
+      const d = ch.delta || {};
+      if (d.reasoning_opaque) sig = d.reasoning_opaque;
+      for (const t of d.tool_calls || []) {
+        const k = t.index ?? calls.size;
+        const cur = calls.get(k) || { id: null, name: "", args: "" };
+        if (t.id) cur.id = t.id;
+        if (t.function && t.function.name) cur.name += t.function.name;
+        if (t.function && typeof t.function.arguments === "string") cur.args += t.function.arguments;
+        calls.set(k, cur);
+      }
+      if (ch.finish_reason) finish = ch.finish_reason;
+      const parts = [];
+      if (thoughts && d.reasoning_text) parts.push({ text: d.reasoning_text, thought: true });
+      if (typeof d.content === "string" && d.content) parts.push({ text: d.content });
+      return parts.length ? wrap(parts) : null;
+    },
+    finish() {
+      if (done) return null;
+      done = true;
+      const list = [...calls.values()].map((x, i) => ({ ...x, id: x.id || `call_s${i}` }));
+      const parts = geminiParts("", "", list, sig);
+      const out = wrap(parts.length ? parts : [{ text: "" }], {
+        finishReason: GEMINI_FINISH[finish] || (finish ? "OTHER" : "STOP") });
+      if (usage) out.usageMetadata = geminiUsage(usage);
+      return out;
+    },
+  };
+}
+
 // Forwarded requests get a connect timeout and an IDLE timeout, never a total
 // one: a long streaming answer keeps the timer reset with every chunk, while a
 // wedged upstream that sends nothing for UPSTREAM_IDLE_MS is cut off instead of
@@ -533,6 +772,121 @@ const server = http.createServer((req, res) => {
       } catch (e) {
         done();
         upstreamFailed(res, e, "responses upstream error");
+      }
+      return;
+    }
+
+    // --- Gemini API (Antigravity CLI `agy`, Gemini CLI) --------------------
+    // agy speaks only the Gemini wire format when pointed at a custom endpoint
+    // (GOOGLE_GEMINI_BASE_URL + GEMINI_API_KEY + modelProvider "gemini").
+    // Translate generateContent / streamGenerateContent to copilot-api's
+    // /v1/chat/completions and the answer back, so Copilot's Gemini models run
+    // inside Google's own harness. The key is accepted and ignored (loopback).
+    const gm = GEMINI_POST_RE.exec(req.url);
+    if (req.method === "POST" && gm) {
+      const action = gm[2];
+      const query = req.url.includes("?") ? req.url.slice(req.url.indexOf("?") + 1) : "";
+      const sse = action === "streamGenerateContent" && /(^|&)alt=sse(&|$)/.test(query);
+      let g;
+      try { g = JSON.parse(body.toString("utf8") || "{}"); }
+      catch { return geminiError(res, 400, "request body is not valid JSON"); }
+      const model = geminiModel(decodeURIComponent(gm[1]), exact);
+      if (model !== gm[1]) console.error(`[gemini] ${gm[1]} -> ${model}`);
+      if (action === "countTokens") {
+        const n = Math.ceil(JSON.stringify(g.contents || (g.generateContentRequest || {}).contents || []).length / 4);
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ totalTokens: n }));
+        return;
+      }
+      const stream = action === "streamGenerateContent";
+      // Thought summaries only when asked for, as Gemini does.
+      const thoughts = !!(((g.generationConfig || {}).thinkingConfig || {}).includeThoughts);
+      let chat;
+      try { chat = geminiToChat(g, model, stream); }
+      catch (e) { return geminiError(res, 400, "cannot translate request: " + e.message); }
+      const payload = Buffer.from(JSON.stringify(chat), "utf8");
+      forwardLocal(res,
+        { host: UPSTREAM_HOST, port: UPSTREAM_PORT, path: "/v1/chat/completions", method: "POST",
+          headers: { "content-type": "application/json", "content-length": payload.length,
+                     accept: stream ? "text/event-stream" : "application/json" } },
+        payload,
+        (ur) => {
+          if (res.writableEnded || res.destroyed) { ur.resume(); return; }
+          if (ur.statusCode !== 200) {
+            const ch = [];
+            ur.on("data", (c) => ch.push(c));
+            ur.on("end", () => {
+              const txt = Buffer.concat(ch).toString("utf8");
+              let msg = txt;
+              try { const e = JSON.parse(txt); msg = (e.error && (e.error.message || e.error.code)) || txt; } catch {}
+              if (UNSUPPORTED_MODEL_RE.test(txt)) rejected.set(model, Date.now());
+              geminiError(res, ur.statusCode, `Copilot (${model}): ${msg}`);
+            });
+            return;
+          }
+          if (!stream) {
+            const ch = [];
+            ur.on("data", (c) => ch.push(c));
+            ur.on("end", () => {
+              let out;
+              try { out = chatToGemini(JSON.parse(Buffer.concat(ch).toString("utf8")), model, thoughts); }
+              catch (e) { return geminiError(res, 502, "bad upstream response: " + e.message); }
+              res.writeHead(200, { "content-type": "application/json" });
+              res.end(JSON.stringify(out));
+            });
+            return;
+          }
+          const st = geminiStream(model, thoughts);
+          const arr = [];                       // JSON-array form (no alt=sse)
+          const emit = (obj) => {
+            if (!obj) return;
+            if (sse) res.write("data: " + JSON.stringify(obj) + "\r\n\r\n");
+            else arr.push(obj);
+          };
+          res.writeHead(200, { "content-type": sse ? "text/event-stream" : "application/json" });
+          let buf = "";
+          if (ur.setEncoding) ur.setEncoding("utf8");
+          ur.on("data", (c) => {
+            buf += String(c);
+            let i;
+            while ((i = buf.indexOf("\n")) >= 0) {
+              const line = buf.slice(0, i).trim();
+              buf = buf.slice(i + 1);
+              if (!line.startsWith("data:")) continue;
+              const d = line.slice(5).trim();
+              if (!d || d === "[DONE]") continue;
+              try { emit(st.chunk(JSON.parse(d))); } catch {}
+            }
+          });
+          ur.on("end", () => {
+            const line = buf.trim();
+            if (line.startsWith("data:") && line.slice(5).trim() !== "[DONE]") {
+              try { emit(st.chunk(JSON.parse(line.slice(5).trim()))); } catch {}
+            }
+            emit(st.finish());
+            if (res.writableEnded || res.destroyed) return;
+            res.end(sse ? undefined : JSON.stringify(arr));
+          });
+        });
+      return;
+    }
+    if (req.method === "GET" && GEMINI_MODELS_RE.test(req.url)) {
+      const one = GEMINI_MODELS_RE.exec(req.url)[1];
+      const ids = [...supported].filter((id) => /^gemini-/.test(id) && !isRejected(id));
+      if (ids.length === 0 && supported.size === 0) ids.push(GEMINI_DEFAULT);
+      const info = (name, id) => ({
+        name: "models/" + name, baseModelId: name, version: id, displayName: id,
+        description: `GitHub Copilot ${id} via copilot-claude-kit`,
+        inputTokenLimit: 1048576, outputTokenLimit: 65536,
+        supportedGenerationMethods: ["generateContent", "streamGenerateContent", "countTokens"],
+        thinking: true,
+      });
+      res.writeHead(200, { "content-type": "application/json" });
+      if (one) {
+        const name = decodeURIComponent(one).replace(/^models\//, "");
+        res.end(JSON.stringify(info(name, geminiModel(name, exact))));
+      } else {
+        res.end(JSON.stringify({ models: ids.map((id) => info(id, id)) }));
       }
       return;
     }
