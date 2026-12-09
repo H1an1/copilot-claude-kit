@@ -1,6 +1,8 @@
 """Offline regression tests; never write to the developer's real HOME."""
 import json
 import os
+import plistlib
+import shutil
 from pathlib import Path
 import subprocess
 import tempfile
@@ -536,6 +538,218 @@ case "$args" in *responses*) echo '{"status":"completed","output":[]}' ;; *) ech
         self.assertIn('kickstart -k',kicks)
         self.assertIn('token likely expired',log)
         self.assertIn('re-auth',notes)
+
+    # ----- Antigravity: bash install.sh --with-antigravity -------------------
+    def agy_env(self, models='"models/gemini-4-neon","models/gemini-3.1-pro-preview"', answer='pong'):
+        """Fake curl for the Gemini API on :4142, and a fake Antigravity.app."""
+        bin_ = self.home / 'bin'; bin_.mkdir(exist_ok=True)
+        (bin_ / 'curl').write_text("""#!/usr/bin/env bash
+case "$*" in
+  *generateContent*) echo '{"candidates":[{"content":{"parts":[{"text":"%s"}]}}]}' ;;
+  *v1beta/models*) echo '{"models":[%s]}' ;;
+  *) exit 0 ;;
+esac
+""" % (answer, models))
+        (bin_ / 'curl').chmod(0o755)
+        app = self.home / 'Applications' / 'Antigravity.app'
+        (app / 'Contents/MacOS').mkdir(parents=True, exist_ok=True); (app / 'Contents/Resources').mkdir(parents=True, exist_ok=True)
+        (app / 'Contents/Info.plist').write_text("""<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundleExecutable</key>
+<string>Electron</string>
+<key>CFBundleIconFile</key>
+<string>icon</string>
+</dict></plist>""")
+        (app / 'Contents/MacOS/Electron').write_text('#!/bin/sh\necho "URL=$AGY_LLM_GATEWAY_URL KEY=$AGY_LLM_GATEWAY_API_KEY PROTO=$AGY_LLM_GATEWAY_WIRE_PROTOCOL MODELS=$AGY_LLM_GATEWAY_MODELS ARGS=$*"\n')
+        (app / 'Contents/MacOS/Electron').chmod(0o755)
+        (app / 'Contents/Resources/icon.icns').write_bytes(b'icns-bytes')
+        return app
+
+    def agy_install(self, extra='', ok=True):
+        return self.run_shell('export PATH="$HOME/bin:$PATH"\n' + self.combined_stubs() + '\n' + extra + '\ndo_with_antigravity', ok=ok)
+
+    def launcher(self):
+        return self.home / 'Applications/Antigravity (Copilot).app'
+
+    def test_antigravity_install_builds_launcher_and_never_touches_claude_or_codex(self):
+        self.agy_env()
+        # Pre-existing, unrelated user config must survive byte for byte.
+        (self.home / '.claude').mkdir(); (self.home / '.claude/settings.json').write_text('{"theme":"dark"}')
+        (self.home / '.codex').mkdir(); (self.home / '.codex/config.toml').write_text('model = "mine"\n')
+        # Make sure no agy CLI from the machine running the tests is on PATH.
+        r = self.agy_install(extra='PATH="$(printf %s "$PATH" | tr : "\\n" | while read -r d; do [ -x "$d/agy" ] || printf "%s:" "$d"; done)"')
+        self.assertEqual((self.home / '.claude/settings.json').read_text(), '{"theme":"dark"}')
+        self.assertEqual((self.home / '.codex/config.toml').read_text(), 'model = "mine"\n')
+        self.assertEqual(sorted(p.name for p in (self.home / '.claude').iterdir()), ['settings.json'])
+        self.assertEqual(sorted(p.name for p in (self.home / '.codex').iterdir()), ['config.toml'])
+        self.assertEqual((self.home / '.copilot-api/watchdog-mode').read_text().strip(), 'gemini')
+        self.assertEqual((self.home / '.copilot-api/gemini-model').read_text().strip(), 'gemini-4-neon')
+        app = self.launcher()
+        info = plistlib.loads((app / 'Contents/Info.plist').read_bytes())
+        self.assertEqual(info['CFBundleExecutable'], 'antigravity-copilot')
+        self.assertEqual(info['CFBundleDisplayName'], 'Antigravity (Copilot)')
+        self.assertEqual(info['CFBundleIconFile'], 'AppIcon')
+        self.assertEqual((app / 'Contents/Resources/AppIcon.icns').read_bytes(), b'icns-bytes')
+        # Run the launcher: it must exec the real binary with the gateway env.
+        out = subprocess.run([str(app / 'Contents/MacOS/antigravity-copilot'), '--foo'], env=self.env,
+                             text=True, capture_output=True, timeout=20)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn('URL=http://127.0.0.1:4142 KEY=copilot PROTO=genai MODELS=gemini-4-neon', out.stdout)
+        self.assertIn(f'--user-data-dir={self.home}/Library/Application Support/Antigravity (Copilot) --foo', out.stdout)
+        self.assertIn('Open "Antigravity (Copilot)" from ~/Applications', r.stdout)
+        self.assertFalse((self.home / '.local/bin/agy-copilot').exists())  # no agy on PATH
+
+    def test_antigravity_falls_back_to_the_served_gemini_model(self):
+        self.agy_env(models='"models/gemini-3.1-pro-preview"')
+        self.agy_install()
+        self.assertEqual((self.home / '.copilot-api/gemini-model').read_text().strip(), 'gemini-3.1-pro-preview')
+        launcher = (self.launcher() / 'Contents/MacOS/antigravity-copilot').read_text()
+        self.assertIn('AGY_LLM_GATEWAY_MODELS="gemini-3.1-pro-preview"', launcher)
+
+    def test_antigravity_missing_app_warns_but_still_sets_up_the_proxy(self):
+        app = self.agy_env()
+        shutil.rmtree(app)
+        r = self.agy_install()
+        self.assertIn('Antigravity.app not found', r.stdout)
+        self.assertIn('https://antigravity.google/download', r.stdout)
+        self.assertEqual((self.home / '.copilot-api/watchdog-mode').read_text().strip(), 'gemini')
+        self.assertTrue((self.home / '.copilot-api/watchdog.sh').exists())
+        self.assertFalse(self.launcher().exists())
+
+    def test_antigravity_app_in_a_custom_location_is_found_via_cfbundleexecutable(self):
+        app = self.agy_env()
+        moved = self.home / 'elsewhere/Antigravity.app'; moved.parent.mkdir()
+        app.rename(moved)
+        self.agy_install(extra=f'export ANTIGRAVITY_APP="{moved}"')
+        launcher = (self.launcher() / 'Contents/MacOS/antigravity-copilot').read_text()
+        self.assertIn(f'REAL="{moved}/Contents/MacOS/Electron"', launcher)
+
+    def test_antigravity_without_gemini_models_fails_clearly_and_makes_no_launcher(self):
+        self.agy_env(models='')
+        r = self.agy_install(ok=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn('serves no Gemini model', r.stderr)
+        self.assertFalse(self.launcher().exists())
+        self.assertFalse((self.home / '.copilot-api/gemini-model').exists())
+
+    def test_antigravity_failed_selftest_is_reported(self):
+        self.agy_env(answer='nope')
+        r = self.agy_install(ok=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("Gemini self-test didn't answer", r.stdout)
+
+    def test_antigravity_agy_cli_wrapper_only_when_agy_is_on_path(self):
+        self.agy_env()
+        (self.home / 'bin/agy').write_text('#!/bin/sh\n'); (self.home / 'bin/agy').chmod(0o755)
+        self.agy_install()
+        wrapper = (self.home / '.local/bin/agy-copilot').read_text()
+        self.assertIn('GOOGLE_GEMINI_BASE_URL="http://127.0.0.1:4142"', wrapper)
+        self.assertIn('Gemini 4 Neon (High)', wrapper)
+
+    def test_antigravity_never_downgrades_an_existing_install_mode(self):
+        self.agy_env()
+        kit = self.home / '.copilot-api'; kit.mkdir()
+        for mode in ['claude', 'codex', 'combined']:
+            (kit / 'watchdog-mode').write_text(mode + '\n')
+            self.agy_install()
+            self.assertEqual((kit / 'watchdog-mode').read_text().strip(), mode)
+            self.assertEqual((kit / 'gemini-model').read_text().strip(), 'gemini-4-neon')
+        # A Claude/Codex install afterwards must not drop Gemini coverage (it never touches gemini-model).
+        self.run_shell('write_watchdog_mode gemini\nwrite_watchdog_mode claude')
+        self.assertEqual((kit / 'watchdog-mode').read_text().strip(), 'claude')
+        self.assertTrue((kit / 'gemini-model').exists())
+
+    def test_antigravity_uninstall_removes_launcher_wrapper_marker_and_leaves_user_config(self):
+        self.agy_env()
+        (self.home / 'bin/agy').write_text('#!/bin/sh\n'); (self.home / 'bin/agy').chmod(0o755)
+        (self.home / '.claude').mkdir(); (self.home / '.claude/settings.json').write_text('{"env":{"FOO":"1"}}')
+        (self.home / '.codex').mkdir(); (self.home / '.codex/config.toml').write_text('model = "mine"\n')
+        self.agy_install()
+        self.run_shell('need_macos() { return 0; }\nlaunchctl() { return 0; }\ndo_uninstall')
+        self.assertFalse(self.launcher().exists())
+        self.assertTrue((self.home / 'Applications/Antigravity.app').exists())  # the real app is never touched
+        self.assertFalse((self.home / '.local/bin/agy-copilot').exists())
+        self.assertFalse((self.home / '.copilot-api/gemini-model').exists())
+        self.assertEqual((self.home / '.claude/settings.json').read_text(), '{"env":{"FOO":"1"}}')
+        self.assertFalse((self.home / '.claude/settings.json.bak').exists())
+        self.assertEqual((self.home / '.codex/config.toml').read_text(), 'model = "mine"\n')
+
+    def test_antigravity_uninstall_keeps_a_foreign_launcher_and_wrapper(self):
+        foreign = self.launcher() / 'Contents/MacOS'; foreign.mkdir(parents=True)
+        (foreign / 'antigravity-copilot').write_text('#!/bin/sh\n# user made\n')
+        (self.home / '.local/bin').mkdir(parents=True); (self.home / '.local/bin/agy-copilot').write_text('mine\n')
+        self.run_shell('need_macos() { return 0; }\nlaunchctl() { return 0; }\ndo_uninstall')
+        self.assertTrue((foreign / 'antigravity-copilot').exists())
+        self.assertEqual((self.home / '.local/bin/agy-copilot').read_text(), 'mine\n')
+
+    def verify_stubs(self):
+        return '''export PATH="$HOME/bin:$PATH"
+need_macos() { return 0; }
+service_loaded() { return 0; }
+plist_binds_loopback() { return 0; }
+is_authed_retry() { return 0; }
+'''
+
+    def test_antigravity_verify_checks_gemini_and_launcher_without_claude_settings(self):
+        self.agy_env()
+        self.agy_install()
+        r = self.run_shell(self.verify_stubs() + 'do_verify')
+        self.assertIn('watchdog mode: Gemini (Antigravity)', r.stdout)
+        self.assertIn('Gemini gemini-4-neon round-trip', r.stdout)
+        self.assertIn('launcher present', r.stdout)
+        self.assertNotIn('settings.json', r.stdout + r.stderr)
+        # A missing launcher or a failing Gemini round trip fails the check.
+        shutil.rmtree(self.launcher())
+        r = self.run_shell(self.verify_stubs() + 'do_verify', ok=False)
+        self.assertNotEqual(r.returncode, 0); self.assertIn('launcher missing', r.stdout)
+        self.agy_env(answer='nope')
+        r = self.run_shell(self.verify_stubs() + 'do_verify', ok=False)
+        self.assertIn('Gemini round-trip failed', r.stderr)
+
+    def test_antigravity_flag_is_dispatched_and_documented(self):
+        self.assertIn('--with-antigravity|with-antigravity) do_with_antigravity ;;', SOURCE)
+        self.assertIn('--with-antigravity', SOURCE.split('set -euo')[0])
+
+    # watchdog: Gemini probe
+    def gemini_watchdog(self, mode, gemini_file, listed, fail=False):
+        script = self.watchdog_script()
+        ok_body = 'exit 22' if fail else "echo '{\"candidates\":[{}]}'"
+        (self.home / 'bin/curl').write_text("""#!/usr/bin/env bash
+echo "$*" >> "$HOME/curl-calls"
+case "$*" in
+  *api.github.com*|*/v1/models*) exit 0 ;;
+  *generateContent*) %s ;;
+  *v1beta/models*) echo '{"models":[%s]}' ;;
+  *) echo '{"type":"message"}' ;;
+esac
+""" % (ok_body, listed))
+        gf = self.home / '.copilot-api/gemini-model'; gf.unlink(missing_ok=True)
+        if gemini_file: gf.write_text(gemini_file + '\n')
+        result = self.run_watchdog(script, mode, 'gpt-6-astra', [])
+        return result, (self.home / 'curl-calls').read_text()
+
+    def test_watchdog_gemini_mode_probes_gemini_only(self):
+        (kicks, notes, log), calls = self.gemini_watchdog('gemini', 'gemini-4-neon', '"models/gemini-4-neon"')
+        self.assertEqual(kicks, '')
+        self.assertIn('models/gemini-4-neon:generateContent', calls)
+        self.assertNotIn('messages', calls); self.assertNotIn('responses', calls)
+        (kicks, notes, log), calls = self.gemini_watchdog('gemini', 'gemini-4-neon', '"models/gemini-4-neon"', fail=True)
+        self.assertIn('kickstart -k', kicks); self.assertIn('Gemini probe failed', log)
+
+    def test_watchdog_adds_gemini_to_an_existing_claude_install_via_the_marker(self):
+        (kicks, _, log), calls = self.gemini_watchdog('claude', 'gemini-4-neon', '"models/gemini-4-neon"', fail=True)
+        self.assertIn('generateContent', calls)
+        self.assertIn('Gemini probe failed', log); self.assertIn('kickstart -k', kicks)
+        # Without the marker a Claude install never probes Gemini.
+        (kicks, _, _), calls = self.gemini_watchdog('claude', None, '"models/gemini-4-neon"', fail=True)
+        self.assertNotIn('generateContent', calls); self.assertEqual(kicks, '')
+
+    def test_watchdog_gemini_tolerates_accounts_without_gemini_and_retired_pins(self):
+        (kicks, _, log), calls = self.gemini_watchdog('gemini', 'gemini-4-neon', '"models/gpt-6-astra"', fail=True)
+        self.assertEqual(kicks, ''); self.assertIn('serves no Gemini models', log)
+        self.assertNotIn('generateContent', calls)
+        (kicks, _, _), calls = self.gemini_watchdog('gemini', 'gemini-old', '"models/gemini-4-neon"')
+        self.assertEqual(kicks, ''); self.assertIn('models/gemini-4-neon:generateContent', calls)
 
     def test_cli_profile(self):
         self.run_shell('CODEX_DESKTOP_MODEL=gpt-5.6-sol; write_codex_profile')

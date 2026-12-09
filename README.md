@@ -254,6 +254,23 @@ untouched — it's a `--profile` overlay.
 > compliance risk, not just a possible ban. Only enable it if that's acceptable
 > for your context.
 
+## Antigravity (optional — Gemini 4 Neon via Copilot)
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/H1an1/copilot-claude-kit/main/install.sh | bash -s -- --with-antigravity
+```
+
+This sets up the same local proxy and adds a Gemini API surface to it, then
+creates **Antigravity (Copilot)** in `~/Applications`. Open that app instead of
+the normal Antigravity (the normal icon stays the Google sign-in version). It
+launches the real `Antigravity.app` against the proxy through Antigravity's
+documented Enterprise Gateway variables, with no Google sign-in, in its own
+profile folder. It never touches `~/.claude` or `~/.codex`, and an existing
+Claude/Codex install keeps working as it was. Install Antigravity first; if it
+is missing the script says so and you can re-run it afterwards. If the `agy` CLI
+is on your `PATH` it also writes an optional `~/.local/bin/agy-copilot`.
+`--verify` checks it and `--uninstall` removes the launcher.
+
 ## Limitations
 
 - **Claude context limits depend on Copilot.** The earlier 4.x setup used a
@@ -331,10 +348,12 @@ bash install.sh --verify      # health check (doctor)
 bash install.sh --uninstall   # remove everything it created (clean revert)
 bash install.sh               # re-run anytime to repair; it's idempotent
 bash install.sh --restore-codex-desktop # undo only the Desktop switch
+bash install.sh --with-antigravity      # Antigravity (Copilot) app, see above
 ```
 
-`--uninstall` removes the services, the normalizer and watchdog scripts, and the
-keys it added to `settings.json` (backing the file up first). It leaves the
+`--uninstall` removes the services, the normalizer and watchdog scripts, the
+`Antigravity (Copilot)` launcher, and the keys it added to `settings.json`
+(backing the file up first, and leaving the file alone if it has none). It leaves the
 `copilot-api` npm package and your Copilot token in place; it prints the two
 commands to remove those if you want a full wipe.
 

@@ -12,6 +12,7 @@
 #   bash install.sh --with-codex-desktop # configure Claude Code + Codex Desktop
 #   bash install.sh --with-codex-desktop --codex-model gpt-6.1-sol
 #   bash install.sh --restore-codex-desktop # undo only the Desktop change
+#   bash install.sh --with-antigravity  # Antigravity app on Copilot Gemini (no Claude/Codex changes)
 #   bash install.sh --verify            # health-check an existing install
 #   bash install.sh --uninstall         # remove everything this script created
 #   bash install.sh --help
@@ -58,6 +59,10 @@ NORM_PLIST="$LA_DIR/com.copilot-api-normalize.plist"
 WATCHDOG="$KIT_DIR/watchdog.sh"
 WATCHDOG_PLIST="$LA_DIR/com.copilot-api-watchdog.plist"
 WATCHDOG_MODE_FILE="$KIT_DIR/watchdog-mode"
+GEMINI_MODEL_FILE="$KIT_DIR/gemini-model"   # present => the watchdog also probes Gemini (--with-antigravity)
+AGY_APP_NAME="Antigravity (Copilot)"
+AGY_APP="${AGY_APP_DIR:-$HOME/Applications}/$AGY_APP_NAME.app"
+AGY_WRAPPER="$HOME/.local/bin/agy-copilot"   # optional, only when the agy CLI is installed
 SETTINGS="$HOME/.claude/settings.json"
 API_PORT=4141
 NORM_PORT=4142
@@ -1084,8 +1089,8 @@ write_watchdog() {
 # copilot-api watchdog
 # --------------------
 # Health is decided by a REAL completion through the configured client path:
-# Anthropic Messages for a Claude install, or OpenAI Responses for a Codex
-# install. It is not decided by GET /v1/models, which copilot-api serves from
+# Anthropic Messages for a Claude install, OpenAI Responses for a Codex
+# install, or Gemini generateContent for an Antigravity install. It is not decided by GET /v1/models, which copilot-api serves from
 # an in-memory cache
 # (`if (!state.models) await cacheModels()`), which never expires — so it keeps
 # answering 200 long after the Copilot token has died or the network has gone.
@@ -1117,6 +1122,7 @@ NORM_PORT=4142                # normalizer
 API_LABEL="com.copilot-api"
 NORM_LABEL="com.copilot-api-normalize"
 MODE_FILE="$HOME/.copilot-api/watchdog-mode"
+GEMINI_FILE="$HOME/.copilot-api/gemini-model"
 LOG_MAX=200000                # bytes; trimmed to the last half when exceeded
 
 stamp() { date '+%Y-%m-%d %H:%M:%S'; }
@@ -1181,18 +1187,49 @@ works_codex() {
   return 1
 }
 
+# End-to-end Gemini health (Antigravity): generateContent through the
+# normalizer's Gemini API surface. An account that serves no Gemini model at
+# all is healthy as far as restarts go, like the no-Claude case.
+works_gemini() {
+  local model="gemini-4-neon" listed out
+  [ ! -f "$GEMINI_FILE" ] || model="$(cat "$GEMINI_FILE" 2>/dev/null || echo gemini-4-neon)"
+  listed="$(curl -fsS -m 10 "http://localhost:$NORM_PORT/v1beta/models" 2>/dev/null)" || return 1
+  case "$listed" in
+    *'"models/gemini-'*) ;;
+    *) log "Copilot account serves no Gemini models; proxy is healthy"; return 0 ;;
+  esac
+  # A retired pinned model falls back to whichever Gemini model is served.
+  case "$listed" in
+    *"\"models/$model\""*) ;;
+    *) model="$(printf '%s' "$listed" | grep -o '"models/gemini-[^"]*"' | head -1 | tr -d '"' | sed 's#^models/##')" ;;
+  esac
+  out="$(curl -fsS -m 40 "http://localhost:$NORM_PORT/v1beta/models/$model:generateContent" \
+    -H 'content-type: application/json' \
+    -d '{"contents":[{"role":"user","parts":[{"text":"reply with exactly one word: pong"}]}]}' \
+    2>/dev/null)" || return 1
+  case "$out" in *'"candidates"'*) return 0 ;; *) return 1 ;; esac
+}
+
+# The mode file picks the Claude/Codex probes ("gemini" = none of them). A
+# Gemini install on top of an existing claude/codex/combined one leaves that
+# mode alone and only adds $GEMINI_FILE, so no coverage is ever dropped, and a
+# later Claude/Codex install keeps the Gemini probe because it never touches
+# that file.
 works() {
-  local mode="claude"
+  local mode="claude" failed=0
   [ -f "$MODE_FILE" ] && mode="$(cat "$MODE_FILE" 2>/dev/null || echo claude)"
   case "$mode" in
-    codex) works_codex ;;
+    codex) works_codex || failed=1 ;;
     combined)
-      local failed=0
       works_claude || { log "Claude Messages probe failed"; failed=1; }
-      works_codex || { log "Codex Responses probe failed"; failed=1; }
-      return "$failed" ;;
-    *) works_claude ;;
+      works_codex || { log "Codex Responses probe failed"; failed=1; } ;;
+    gemini) works_gemini || { log "Gemini probe failed"; failed=1; } ;;
+    *) works_claude || failed=1 ;;
   esac
+  if [ "$mode" != "gemini" ] && [ -f "$GEMINI_FILE" ]; then
+    works_gemini || { log "Gemini probe failed"; failed=1; }
+  fi
+  return "$failed"
 }
 
 # Is the machine actually online? Without this, a closed lid / dropped VPN is
@@ -2033,6 +2070,154 @@ readline.createInterface({ input: child.stdout }).on("line", line => {
 APPROVAL_TEST_EOF
 }
 
+# Watchdog mode on install. A Gemini-only install is mode "gemini"; on top of an
+# existing claude/codex/combined install the mode is left as it is (the Gemini
+# probe lives in $GEMINI_MODEL_FILE, see works() in the watchdog).
+write_watchdog_mode() {  # $1 = mode this install wants probed
+  local want="$1" cur=""
+  [ -f "$WATCHDOG_MODE_FILE" ] && cur="$(cat "$WATCHDOG_MODE_FILE" 2>/dev/null)"
+  if [ "$want" = "gemini" ]; then
+    case "$cur" in claude|codex|combined) want="$cur" ;; esac
+  fi
+  printf '%s\n' "$want" > "$WATCHDOG_MODE_FILE"
+}
+
+# ----- Antigravity (desktop app on Copilot's Gemini) ------------------------
+plist_value() {  # $1=Info.plist $2=key
+  local v=""
+  if [ -x /usr/libexec/PlistBuddy ]; then
+    v="$(/usr/libexec/PlistBuddy -c "Print :$2" "$1" 2>/dev/null)" || v=""
+  fi
+  [ -n "$v" ] || v="$(tr -d '\n' < "$1" 2>/dev/null | sed -n "s/.*<key>$2<\/key>[[:space:]]*<string>\([^<]*\)<\/string>.*/\1/p")"
+  printf '%s' "$v"
+}
+
+find_antigravity_app() {  # prints the Antigravity.app path, or returns 1
+  local c
+  for c in "${ANTIGRAVITY_APP:-}" /Applications/Antigravity.app "$HOME/Applications/Antigravity.app"; do
+    [ -n "$c" ] && [ -f "$c/Contents/Info.plist" ] && { printf '%s' "$c"; return 0; }
+  done
+  return 1
+}
+
+# The model Antigravity will use: gemini-4-neon when Copilot serves it, else the
+# first Gemini model it lists. Empty when the account serves none.
+detect_gemini_model() {
+  local listed ids
+  listed="$(curl -fsS -m 10 "http://127.0.0.1:${NORM_PORT}/v1beta/models" 2>/dev/null)" || return 1
+  ids="$(printf '%s' "$listed" | grep -o '"models/gemini-[^"]*"' | tr -d '"' | sed 's#^models/##')"
+  case "
+$ids
+" in
+    *"
+gemini-4-neon
+"*) printf 'gemini-4-neon' ;;
+    *) printf '%s' "$ids" | head -1 ;;
+  esac
+}
+
+gemini_smoke_test() {  # $1 = model; generateContent through the normalizer must answer
+  local out
+  out="$(curl -fsS -m 40 "http://127.0.0.1:${NORM_PORT}/v1beta/models/$1:generateContent" \
+    -H 'content-type: application/json' \
+    -d '{"contents":[{"role":"user","parts":[{"text":"Reply with the single word: pong"}]}]}' 2>/dev/null)" || return 1
+  printf '%s' "$out" | grep -qi pong
+}
+
+# "Antigravity (Copilot).app": a tiny bundle whose executable sets the
+# Enterprise Gateway env and execs the real Antigravity binary. The normal
+# Antigravity.app is not touched and stays the Google-sign-in version.
+write_antigravity_launcher() {  # $1 = Antigravity.app  $2 = model
+  local src="$1" model="$2" exe icon plist res="$AGY_APP/Contents/Resources" iconkey=""
+  plist="$src/Contents/Info.plist"
+  exe="$(plist_value "$plist" CFBundleExecutable)"
+  [ -n "$exe" ] && [ -f "$src/Contents/MacOS/$exe" ] || return 1
+  rm -rf "$AGY_APP"
+  mkdir -p "$AGY_APP/Contents/MacOS" "$res"
+  icon="$(plist_value "$plist" CFBundleIconFile)"
+  if [ -n "$icon" ]; then
+    case "$icon" in *.icns) ;; *) icon="$icon.icns" ;; esac
+    if [ -f "$src/Contents/Resources/$icon" ] && cp "$src/Contents/Resources/$icon" "$res/AppIcon.icns" 2>/dev/null; then
+      iconkey="  <key>CFBundleIconFile</key><string>AppIcon</string>"
+    fi
+  fi
+  cat > "$AGY_APP/Contents/Info.plist" <<PLIST_EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleName</key><string>$AGY_APP_NAME</string>
+  <key>CFBundleDisplayName</key><string>$AGY_APP_NAME</string>
+  <key>CFBundleIdentifier</key><string>com.copilot-claude-kit.antigravity</string>
+  <key>CFBundleExecutable</key><string>antigravity-copilot</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleVersion</key><string>1</string>
+$iconkey
+</dict>
+</plist>
+PLIST_EOF
+  cat > "$AGY_APP/Contents/MacOS/antigravity-copilot" <<LAUNCH_EOF
+#!/bin/sh
+# Written by copilot-claude-kit (bash install.sh --with-antigravity).
+# Runs the real Antigravity against the local Copilot proxy (Gemini API).
+REAL="$src/Contents/MacOS/$exe"
+if [ ! -x "\$REAL" ]; then
+  osascript -e 'display dialog "Antigravity.app was moved or removed. Re-run: bash install.sh --with-antigravity" buttons {"OK"}' >/dev/null 2>&1
+  exit 1
+fi
+export AGY_LLM_GATEWAY_URL="http://127.0.0.1:${NORM_PORT}"
+export AGY_LLM_GATEWAY_API_KEY="copilot"
+export AGY_LLM_GATEWAY_WIRE_PROTOCOL="genai"
+export AGY_LLM_GATEWAY_MODELS="$model"
+# Own profile dir: no clash with a running normal Antigravity (Electron would
+# hand the launch to it, without these variables) or with its Google sign-in.
+exec "\$REAL" --user-data-dir="\$HOME/Library/Application Support/$AGY_APP_NAME" "\$@"
+LAUNCH_EOF
+  chmod +x "$AGY_APP/Contents/MacOS/antigravity-copilot"
+  touch "$AGY_APP" 2>/dev/null || true
+}
+
+write_agy_wrapper() {  # optional CLI wrapper, only when agy is on PATH
+  mkdir -p "$(dirname "$AGY_WRAPPER")"
+  cat > "$AGY_WRAPPER" <<AGY_EOF
+#!/bin/sh
+# Written by copilot-claude-kit (bash install.sh --with-antigravity).
+export GOOGLE_GEMINI_BASE_URL="http://127.0.0.1:${NORM_PORT}" GEMINI_API_KEY="copilot-claude-kit"
+exec agy --settings '{"modelProvider":"gemini","model":"Gemini 4 Neon (High)"}' "\$@"
+AGY_EOF
+  chmod +x "$AGY_WRAPPER"
+}
+
+do_with_antigravity() {
+  # Proxy only: no ~/.claude or ~/.codex changes, ever.
+  do_install gemini || return $?
+  step "Setting up Antigravity (Gemini via Copilot)"
+  local model app rc=0
+  model="$(detect_gemini_model)" || model=""
+  if [ -z "$model" ]; then
+    err "This Copilot account serves no Gemini model (GET :$NORM_PORT/v1beta/models lists none)."
+    err "The proxy is installed, but Antigravity needs a Gemini model; check your Copilot plan or org policy."
+    return 1
+  fi
+  ok "Copilot serves $model"
+  printf '%s\n' "$model" > "$GEMINI_MODEL_FILE"
+  if gemini_smoke_test "$model"; then ok "Gemini round-trip through :$NORM_PORT/v1beta succeeded"
+  else warn "Gemini self-test didn't answer; check /tmp/com.copilot-api-normalize.err"; rc=1; fi
+  if app="$(find_antigravity_app)" && write_antigravity_launcher "$app" "$model"; then
+    ok "created \"$AGY_APP\""
+    printf '\n%s%s Open "%s" from ~/Applications.%s\n' "$G" "$B" "$AGY_APP_NAME" "$X"
+    say "(The normal Antigravity icon stays the Google sign-in version.)"
+  else
+    warn "Antigravity.app not found in /Applications or ~/Applications, so no launcher was created."
+    warn "Install it from https://antigravity.google/download , then re-run: bash install.sh --with-antigravity"
+  fi
+  if command -v agy >/dev/null 2>&1; then
+    write_agy_wrapper
+    ok "also wrote $AGY_WRAPPER for the agy CLI"
+  fi
+  return "$rc"
+}
+
 do_with_codex() {
   do_install codex
   step "Setting up Codex (GitHub Copilot via Responses API)"
@@ -2164,13 +2349,16 @@ do_install() {
   fi
 
   step "Installing the watchdog (auto-heals a wedged daemon after sleep/reboot)"
-  printf '%s\n' "$install_mode" > "$WATCHDOG_MODE_FILE"
+  write_watchdog_mode "$install_mode"
   write_watchdog
   write_watchdog_plist
   load_service "$WATCHDOG_PLIST" "com.copilot-api-watchdog"
   ok "watchdog active — probes :$API_PORT/:$NORM_PORT every ${WATCHDOG_INTERVAL}s"
 
-  if [ "$install_mode" = "codex" ]; then
+  if [ "$install_mode" = "gemini" ]; then
+    ok "proxy ready (Claude and Codex settings left untouched)"
+    return 0
+  elif [ "$install_mode" = "codex" ]; then
     step "Codex proxy ready"
     ok "watchdog will probe the Responses API (Claude settings left untouched)"
   else
@@ -2198,6 +2386,7 @@ do_install() {
   fi
   say "Add Codex CLI profile:  bash install.sh --with-codex"
   say "Configure Codex Desktop: bash install.sh --with-codex-desktop"
+  say "Antigravity (Gemini):   bash install.sh --with-antigravity"
   say "Health-check anytime:  bash install.sh --verify"
   say "Remove everything:     bash install.sh --uninstall"
   return "$smoke_rc"
@@ -2223,7 +2412,9 @@ do_verify() {
   elif ! net_ok; then warn "can't reach github.com — network/VPN issue, not auth; reconnect and re-check"; fail=1
   else err "not authorized to Copilot (run: copilot-api auth)"; fail=1; fi
 
-  if [ "$install_mode" = "codex" ]; then
+  if [ "$install_mode" = "gemini" ]; then
+    ok "watchdog mode: Gemini (Antigravity)"
+  elif [ "$install_mode" = "codex" ]; then
     ok "watchdog mode: Codex Responses API"
   else
     if [ -f "$SETTINGS" ] && grep -q "localhost:$NORM_PORT" "$SETTINGS" 2>/dev/null; then
@@ -2242,6 +2433,18 @@ do_verify() {
   if [ "$install_mode" = "combined" ] && ! grep -qF "$CODEX_ROOT_BEGIN" "$CODEX_CONFIG" 2>/dev/null; then
     err "Combined install is missing Codex Desktop configuration; re-run --with-codex-desktop"
     fail=1
+  fi
+
+  if [ "$install_mode" = "gemini" ] || [ -f "$GEMINI_MODEL_FILE" ] || [ -d "$AGY_APP" ]; then
+    step "Antigravity check"
+    local gmodel
+    gmodel="$(cat "$GEMINI_MODEL_FILE" 2>/dev/null)" || gmodel=""
+    [ -n "$gmodel" ] || gmodel="$(detect_gemini_model)" || gmodel=""
+    if [ -z "$gmodel" ]; then err "no Gemini model served by this Copilot account"; fail=1
+    elif gemini_smoke_test "$gmodel"; then ok "Gemini $gmodel round-trip through :$NORM_PORT/v1beta succeeded"
+    else err "Gemini round-trip failed — check /tmp/com.copilot-api-normalize.err"; fail=1; fi
+    if [ -x "$AGY_APP/Contents/MacOS/antigravity-copilot" ]; then ok "launcher present: $AGY_APP"
+    else warn "launcher missing: re-run bash install.sh --with-antigravity (needs Antigravity.app installed)"; fail=1; fi
   fi
 
   if [ -f "$CODEX_PROFILE" ]; then
@@ -2274,7 +2477,13 @@ do_uninstall() {
   launchctl unload "$NORM_PLIST" >/dev/null 2>&1 || true
   launchctl unload "$WATCHDOG_PLIST" >/dev/null 2>&1 || true
   rm -f "$API_PLIST" "$NORM_PLIST" "$WATCHDOG_PLIST" && ok "removed launchd services"
-  rm -f "$NORMALIZER" "$WATCHDOG" "$WATCHDOG_MODE_FILE" "$CODEX_WATCHDOG_MODEL_FILE" && ok "removed normalizer + watchdog scripts"
+  rm -f "$NORMALIZER" "$WATCHDOG" "$WATCHDOG_MODE_FILE" "$CODEX_WATCHDOG_MODEL_FILE" "$GEMINI_MODEL_FILE" && ok "removed normalizer + watchdog scripts"
+  if [ -f "$AGY_APP/Contents/MacOS/antigravity-copilot" ] && grep -qF "copilot-claude-kit" "$AGY_APP/Contents/MacOS/antigravity-copilot" 2>/dev/null; then
+    rm -rf "$AGY_APP" && ok "removed \"$AGY_APP_NAME\" launcher"
+  fi
+  if [ -f "$AGY_WRAPPER" ] && grep -qF "copilot-claude-kit" "$AGY_WRAPPER" 2>/dev/null; then
+    rm -f "$AGY_WRAPPER" && ok "removed $AGY_WRAPPER"
+  fi
   rm -f /tmp/com.copilot-api-watchdog.log /tmp/com.copilot-api-watchdog.notified \
         /tmp/com.copilot-api-watchdog.out /tmp/com.copilot-api-watchdog.err 2>/dev/null || true
   rmdir "$KIT_DIR" >/dev/null 2>&1 || true
@@ -2284,11 +2493,13 @@ do_uninstall() {
 const fs = require("fs");
 const path = process.argv[2];
 let d; try { d = JSON.parse(fs.readFileSync(path, "utf8")); } catch { process.exit(0); }
-if (d && d.env) {
-  fs.copyFileSync(path, path + ".bak");
-  for (const k of ["ANTHROPIC_BASE_URL","ANTHROPIC_AUTH_TOKEN","ANTHROPIC_MODEL","ANTHROPIC_DEFAULT_OPUS_MODEL","ANTHROPIC_DEFAULT_SONNET_MODEL","ANTHROPIC_DEFAULT_HAIKU_MODEL","ANTHROPIC_DEFAULT_MODEL","ANTHROPIC_SMALL_FAST_MODEL",
+const ours = ["ANTHROPIC_BASE_URL","ANTHROPIC_AUTH_TOKEN","ANTHROPIC_MODEL","ANTHROPIC_DEFAULT_OPUS_MODEL","ANTHROPIC_DEFAULT_SONNET_MODEL","ANTHROPIC_DEFAULT_HAIKU_MODEL","ANTHROPIC_DEFAULT_MODEL","ANTHROPIC_SMALL_FAST_MODEL",
                     "CLAUDE_CODE_DISABLE_LEGACY_MODEL_REMAP","CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS",
-                    "DISABLE_PROMPT_CACHING","CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"]) delete d.env[k];
+                    "DISABLE_PROMPT_CACHING","CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"];
+// Leave the file byte-for-byte alone (no rewrite, no .bak) when none of our keys are in it.
+if (d && d.env && ours.some((k) => k in d.env)) {
+  fs.copyFileSync(path, path + ".bak");
+  for (const k of ours) delete d.env[k];
   if (Object.keys(d.env).length === 0) delete d.env;
   fs.writeFileSync(path, JSON.stringify(d, null, 2));
   console.log("  removed our keys from " + path + " (backup: " + path + ".bak)");
@@ -2338,6 +2549,7 @@ case "$COMMAND" in
   ""|install)   do_install ;;
   --with-codex|with-codex) do_with_codex ;;
   --with-codex-desktop|with-codex-desktop) do_with_codex_desktop ;;
+  --with-antigravity|with-antigravity) do_with_antigravity ;;
   --restore-codex-desktop|restore-codex-desktop) do_restore_codex_desktop ;;
   --verify|verify|doctor) do_verify ;;
   --uninstall|uninstall)  do_uninstall ;;
