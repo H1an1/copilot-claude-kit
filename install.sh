@@ -7,7 +7,8 @@
 # automatically so it "just works".
 #
 # Usage:
-#   bash install.sh                     # install / repair (idempotent)
+#   bash install.sh                     # menu: pick what to set up (Claude Code, Codex CLI/app, Antigravity)
+#   bash install.sh install             # no menu: Claude Code only (idempotent repair)
 #   bash install.sh --with-codex        # add a Codex CLI profile
 #   bash install.sh --with-codex-desktop # configure Claude Code + Codex Desktop
 #   bash install.sh --with-codex-desktop --codex-model gpt-6.1-sol
@@ -2070,15 +2071,20 @@ readline.createInterface({ input: child.stdout }).on("line", line => {
 APPROVAL_TEST_EOF
 }
 
-# Watchdog mode on install. A Gemini-only install is mode "gemini"; on top of an
-# existing claude/codex/combined install the mode is left as it is (the Gemini
-# probe lives in $GEMINI_MODEL_FILE, see works() in the watchdog).
+# Watchdog mode on install. It always covers what this install wants PLUS what an
+# earlier install already had (claude + codex => combined), so a later install
+# never drops coverage. "gemini" means neither Claude nor Codex is probed; the
+# Gemini probe itself lives in $GEMINI_MODEL_FILE (see works() in the watchdog).
 write_watchdog_mode() {  # $1 = mode this install wants probed
-  local want="$1" cur=""
+  local want="$1" cur="" m c=0 x=0
   [ -f "$WATCHDOG_MODE_FILE" ] && cur="$(cat "$WATCHDOG_MODE_FILE" 2>/dev/null)"
-  if [ "$want" = "gemini" ]; then
-    case "$cur" in claude|codex|combined) want="$cur" ;; esac
-  fi
+  for m in "$cur" "$want"; do
+    case "$m" in claude) c=1 ;; codex) x=1 ;; combined) c=1; x=1 ;; esac
+  done
+  if [ "$c" = 1 ] && [ "$x" = 1 ]; then want=combined
+  elif [ "$c" = 1 ]; then want=claude
+  elif [ "$x" = 1 ]; then want=codex
+  else want=gemini; fi
   printf '%s\n' "$want" > "$WATCHDOG_MODE_FILE"
 }
 
@@ -2191,8 +2197,14 @@ AGY_EOF
 do_with_antigravity() {
   # Proxy only: no ~/.claude or ~/.codex changes, ever.
   do_install gemini || return $?
+  setup_antigravity
+}
+
+# Antigravity harness (the proxy is already up). Sets AGY_LAUNCHER_MADE.
+setup_antigravity() {
   step "Setting up Antigravity (Gemini via Copilot)"
   local model app rc=0
+  AGY_LAUNCHER_MADE=0
   model="$(detect_gemini_model)" || model=""
   if [ -z "$model" ]; then
     err "This Copilot account serves no Gemini model (GET :$NORM_PORT/v1beta/models lists none)."
@@ -2205,8 +2217,11 @@ do_with_antigravity() {
   else warn "Gemini self-test didn't answer; check /tmp/com.copilot-api-normalize.err"; rc=1; fi
   if app="$(find_antigravity_app)" && write_antigravity_launcher "$app" "$model"; then
     ok "created \"$AGY_APP\""
-    printf '\n%s%s Open "%s" from ~/Applications.%s\n' "$G" "$B" "$AGY_APP_NAME" "$X"
-    say "(The normal Antigravity icon stays the Google sign-in version.)"
+    AGY_LAUNCHER_MADE=1
+    if [ -z "${MULTI:-}" ]; then
+      printf '\n%s%s Open "%s" from ~/Applications.%s\n' "$G" "$B" "$AGY_APP_NAME" "$X"
+      say "(The normal Antigravity icon stays the Google sign-in version.)"
+    fi
   else
     warn "Antigravity.app not found in /Applications or ~/Applications, so no launcher was created."
     warn "Install it from https://antigravity.google/download , then re-run: bash install.sh --with-antigravity"
@@ -2222,12 +2237,22 @@ do_with_codex() {
   do_install codex
   step "Setting up Codex (GitHub Copilot via Responses API)"
   select_codex_models
+  setup_codex_cli || true   # a failed self-test is a warning here, as before
+}
+
+# Codex CLI profile (~/.codex/copilot.config.toml only; the proxy is up and
+# select_codex_models has run).
+setup_codex_cli() {
   build_codex_catalog "$CODEX_PROFILE_CATALOG"
   write_codex_profile
   printf '%s\n' "$CODEX_DESKTOP_MODEL" > "$CODEX_WATCHDOG_MODEL_FILE"
-  if codex_smoke_test; then ok "Codex round-trip through :$NORM_PORT/v1/responses succeeded"; else warn "Codex self-test didn't complete; the proxy is up — try 'codex --profile copilot'"; fi
-  printf '\n%s%s Codex ready.%s Run: %scodex --profile copilot%s\n' "$G" "$B" "$X" "$B" "$X"
+  local rc=0
+  if codex_smoke_test; then ok "Codex round-trip through :$NORM_PORT/v1/responses succeeded"; else warn "Codex self-test didn't complete; the proxy is up — try 'codex --profile copilot'"; rc=1; fi
+  if [ -z "${MULTI:-}" ]; then
+    printf '\n%s%s Codex ready.%s Run: %scodex --profile copilot%s\n' "$G" "$B" "$X" "$B" "$X"
+  fi
   command -v codex >/dev/null 2>&1 || warn "codex CLI not found on PATH — install it, then use 'codex --profile copilot'"
+  return "$rc"
 }
 
 do_with_codex_desktop() {
@@ -2237,6 +2262,20 @@ do_with_codex_desktop() {
   step "Checking Codex models through Copilot's Responses API"
   select_codex_models
 
+  setup_codex_desktop || approval_rc=$?
+
+  printf '\n%s%s Claude Code + Codex Desktop are configured.%s Fully quit and reopen both clients.%s\n' "$G" "$B" "$X" "$X"
+  say "This changes the shared user-level Codex model/provider selection."
+  say "Undo only the Codex change (keep Claude): bash install.sh --restore-codex-desktop"
+  [ "$claude_rc" -eq 0 ] || return "$claude_rc"
+  return "$approval_rc"
+}
+
+# Codex Desktop global config (the proxy is up and select_codex_models has run).
+# Returns the approval-boundary result; 2 (no Codex executable to test with) is
+# reported as unverified, not as a failure.
+setup_codex_desktop() {
+  local approval_rc=0
   step "Setting up Codex Desktop globally (with reversible config merge)"
   write_codex_catalog
   merge_codex_desktop_config
@@ -2259,12 +2298,7 @@ do_with_codex_desktop() {
     approval_rc=$?
     warn "Approval self-test NOT verified. Run --verify after installing/updating Codex; use Ask for approval in the app."
   fi
-
-  printf '\n%s%s Claude Code + Codex Desktop are configured.%s Fully quit and reopen both clients.%s\n' "$G" "$B" "$X" "$X"
-  say "This changes the shared user-level Codex model/provider selection."
-  say "Undo only the Codex change (keep Claude): bash install.sh --restore-codex-desktop"
-  [ "$claude_rc" -eq 0 ] || return "$claude_rc"
-  [ "$approval_rc" -eq 2 ] && return 0  # no installed Codex: explicitly reported as unverified
+  [ "$approval_rc" -eq 2 ] && return 0
   return "$approval_rc"
 }
 
@@ -2272,9 +2306,15 @@ do_restore_codex_desktop() {
   need_macos
   step "Restoring Codex Desktop configuration"
   restore_codex_desktop_config
-  if [ -f "$WATCHDOG_MODE_FILE" ] && [ "$(cat "$WATCHDOG_MODE_FILE")" = "combined" ]; then
+  local mode=""
+  [ -f "$WATCHDOG_MODE_FILE" ] && mode="$(cat "$WATCHDOG_MODE_FILE" 2>/dev/null)"
+  if [ "$mode" = "combined" ] && [ ! -f "$CODEX_PROFILE" ]; then
     printf '%s\n' claude > "$WATCHDOG_MODE_FILE"
     ok "Claude configuration retained; watchdog now checks Claude"
+  elif [ "$mode" = "codex" ] && [ ! -f "$CODEX_PROFILE" ]; then
+    # Codex Desktop was the only Codex client; nothing left to probe for Codex.
+    if [ -f "$GEMINI_MODEL_FILE" ]; then printf '%s\n' gemini > "$WATCHDOG_MODE_FILE"; else printf '%s\n' claude > "$WATCHDOG_MODE_FILE"; fi
+    ok "watchdog no longer probes Codex"
   fi
   say ""
   ok "Codex Desktop settings restored. Fully quit and reopen the app."
@@ -2283,8 +2323,10 @@ do_restore_codex_desktop() {
 # ===========================================================================
 #  commands
 # ===========================================================================
-do_install() {
-  local install_mode="${1:-claude}" smoke_rc=0
+# Shared by every harness: prerequisites, copilot-api, GitHub login, normalizer,
+# watchdog. $1 = the watchdog mode this install wants (merged with any existing).
+install_proxy() {
+  local install_mode="${1:-claude}"
   need_macos
   step "Checking prerequisites"
   ensure_node
@@ -2354,7 +2396,40 @@ do_install() {
   write_watchdog_plist
   load_service "$WATCHDOG_PLIST" "com.copilot-api-watchdog"
   ok "watchdog active — probes :$API_PORT/:$NORM_PORT every ${WATCHDOG_INTERVAL}s"
+}
 
+# Claude Code harness: ~/.claude/settings.json + its self-test (the proxy is up).
+setup_claude() {
+  local smoke_rc=0
+  say "Opus 5.5 requires Claude Code 2.1.280 or newer: run claude update."
+  step "Pointing Claude Code at the proxy (~/.claude/settings.json)"
+  merge_settings || die "could not write Claude settings"
+
+  step "End-to-end self-test"
+  local claude_rc=0
+  claude_models_available || claude_rc=$?
+  if [ "$claude_rc" -eq 1 ]; then
+    smoke_rc=1
+    err "$NO_CLAUDE_HINT"
+    warn "Claude settings are in place and will work once Claude models are enabled; Codex/GPT models are unaffected (bash install.sh --with-codex)."
+  elif smoke_test; then
+    ok "Opus 5.5 round-trip through :$NORM_PORT succeeded"
+  else
+    smoke_rc=1
+    warn "Opus 5.5 self-test failed: check account rollout/model policy and /tmp/com.copilot-api.err. Opus 5.5 access is NOT verified."
+  fi
+
+  if [ -z "${MULTI:-}" ]; then
+    printf '\n%s%s Claude proxy configured.%s Open a NEW terminal and run: %sclaude%s\n' "$G" "$B" "$X" "$B" "$X"
+    say "Claude Desktop's built-in Claude Code will use this automatically too."
+    say "If a saved model still selects an older version, run /model opus (or /model claude-opus-5-5)."
+  fi
+  return "$smoke_rc"
+}
+
+do_install() {
+  local install_mode="${1:-claude}" smoke_rc=0
+  install_proxy "$install_mode"
   if [ "$install_mode" = "gemini" ]; then
     ok "proxy ready (Claude and Codex settings left untouched)"
     return 0
@@ -2362,27 +2437,7 @@ do_install() {
     step "Codex proxy ready"
     ok "watchdog will probe the Responses API (Claude settings left untouched)"
   else
-    say "Opus 5.5 requires Claude Code 2.1.280 or newer: run claude update."
-    step "Pointing Claude Code at the proxy (~/.claude/settings.json)"
-    merge_settings || die "could not write Claude settings"
-
-    step "End-to-end self-test"
-    local claude_rc=0
-    claude_models_available || claude_rc=$?
-    if [ "$claude_rc" -eq 1 ]; then
-      smoke_rc=1
-      err "$NO_CLAUDE_HINT"
-      warn "Claude settings are in place and will work once Claude models are enabled; Codex/GPT models are unaffected (bash install.sh --with-codex)."
-    elif smoke_test; then
-      ok "Opus 5.5 round-trip through :$NORM_PORT succeeded"
-    else
-      smoke_rc=1
-      warn "Opus 5.5 self-test failed: check account rollout/model policy and /tmp/com.copilot-api.err. Opus 5.5 access is NOT verified."
-    fi
-
-    printf '\n%s%s Claude proxy configured.%s Open a NEW terminal and run: %sclaude%s\n' "$G" "$B" "$X" "$B" "$X"
-    say "Claude Desktop's built-in Claude Code will use this automatically too."
-    say "If a saved model still selects an older version, run /model opus (or /model claude-opus-5-5)."
+    setup_claude || smoke_rc=$?
   fi
   say "Add Codex CLI profile:  bash install.sh --with-codex"
   say "Configure Codex Desktop: bash install.sh --with-codex-desktop"
@@ -2430,8 +2485,8 @@ do_verify() {
     elif smoke_test; then ok "Opus 5.5 round-trip through :$NORM_PORT succeeded"; else err "smoke test failed — check /tmp/com.copilot-api.err"; fail=1; fi
   fi
 
-  if [ "$install_mode" = "combined" ] && ! grep -qF "$CODEX_ROOT_BEGIN" "$CODEX_CONFIG" 2>/dev/null; then
-    err "Combined install is missing Codex Desktop configuration; re-run --with-codex-desktop"
+  if [ "$install_mode" = "combined" ] && [ ! -f "$CODEX_PROFILE" ] && ! grep -qF "$CODEX_ROOT_BEGIN" "$CODEX_CONFIG" 2>/dev/null; then
+    err "Combined install is missing its Codex configuration; re-run --with-codex or --with-codex-desktop"
     fail=1
   fi
 
@@ -2526,6 +2581,143 @@ NODE_EOF
   ok "${B}Uninstalled.${X}"
 }
 
+# ===========================================================================
+#  interactive menu (plain `install.sh` with no flags)
+# ===========================================================================
+MENU_LABELS=("Claude Code" "Codex CLI" "Codex app (Desktop)" "Antigravity app")
+MENU_KEYS=(claude codex desktop antigravity)
+
+print_menu() {
+  printf '\n%sWhat do you want to set up on GitHub Copilot?%s\n\n' "$B" "$X"
+  printf '  1) Claude Code            (the claude CLI and Claude Desktop'"'"'s Claude Code)\n'
+  printf '  2) Codex CLI              (codex --profile copilot)\n'
+  printf '  3) Codex app (Desktop)    (changes your global Codex model/provider; undo: --restore-codex-desktop)\n'
+  printf '  4) Antigravity app        (Gemini 4 Neon; adds "Antigravity (Copilot)" to ~/Applications)\n\n'
+  printf 'Pick one or more by number, e.g. %s1 3 4%s, then press Enter (q to quit).\n' "$B" "$X"
+}
+
+# Turn "1 3, 4" into PICKS=(claude desktop antigravity), in menu order and
+# without duplicates. Returns 1 (with a message) on anything else.
+parse_picks() {
+  local line="${1//,/ }" tok n seen=" "
+  PICKS=()
+  # shellcheck disable=SC2086
+  set -- $line
+  [ "$#" -gt 0 ] || { warn "Nothing entered. Type at least one number from 1 to ${#MENU_KEYS[@]} (or q to quit)."; return 1; }
+  for tok in "$@"; do
+    case "$tok" in
+      [1-9]) n="$tok" ;;
+      *) warn "Not understood: \"$tok\". Use the numbers 1-${#MENU_KEYS[@]} separated by spaces, e.g. 1 3."; return 1 ;;
+    esac
+    [ "$n" -le "${#MENU_KEYS[@]}" ] || { warn "There is no option $n. Use the numbers 1-${#MENU_KEYS[@]}."; return 1; }
+    case "$seen" in *" $n "*) ;; *) seen="$seen$n " ;; esac
+  done
+  for n in 1 2 3 4; do
+    case "$seen" in *" $n "*) PICKS+=("${MENU_KEYS[$((n-1))]}") ;; esac
+  done
+}
+
+picks_summary() {  # "Claude Code, Codex app (Desktop)"
+  local out="" k i
+  for k in "${PICKS[@]}"; do
+    for i in "${!MENU_KEYS[@]}"; do
+      [ "${MENU_KEYS[$i]}" = "$k" ] && out="${out:+$out, }${MENU_LABELS[$i]}"
+    done
+  done
+  printf '%s' "$out"
+}
+
+# Ask on the real terminal (under `curl | bash` stdin is this script).
+# CCK_MENU_TTY=<file> replaces /dev/tty (tests). Returns 0 with PICKS set,
+# 2 if there is no terminal to ask on, 3 if the user quit or input ended.
+menu_select() {
+  local src="${CCK_MENU_TTY:-/dev/tty}" line ans
+  ( exec 3< "$src" ) 2>/dev/null || return 2
+  exec 3< "$src"
+  print_menu
+  while :; do
+    printf '> '
+    if ! IFS= read -r -u 3 line; then echo; exec 3<&-; return 3; fi
+    case "$line" in q|Q|quit|exit) exec 3<&-; return 3 ;; esac
+    parse_picks "$line" || continue
+    printf '\nSetting up: %s%s%s. Continue? [Y/n] ' "$B" "$(picks_summary)" "$X"
+    if ! IFS= read -r -u 3 ans; then echo; exec 3<&-; return 3; fi
+    case "$ans" in
+      ""|y|Y|yes|YES|Yes) exec 3<&-; return 0 ;;
+      n|N|no|NO|No) echo; print_menu ;;
+      *) warn "Please answer y or n."; echo; print_menu ;;
+    esac
+  done
+}
+
+# Set up exactly what was picked: one shared proxy/login/watchdog, then only the
+# chosen harnesses. $@ = claude codex desktop antigravity (any subset).
+do_setup() {
+  local want_claude=0 want_codex=0 want_desktop=0 want_agy=0 k mode rc=0 r
+  local claude_rc="" codex_rc="" desktop_rc="" agy_rc=""
+  for k in "$@"; do
+    case "$k" in
+      claude) want_claude=1 ;; codex) want_codex=1 ;;
+      desktop) want_desktop=1 ;; antigravity) want_agy=1 ;;
+    esac
+  done
+  # Claude and Codex are probed per what is picked; install_proxy merges in
+  # whatever an earlier install already had. Gemini only adds its own marker.
+  if [ "$want_claude" = 1 ] && { [ "$want_codex" = 1 ] || [ "$want_desktop" = 1 ]; }; then mode=combined
+  elif [ "$want_claude" = 1 ]; then mode=claude
+  elif [ "$want_codex" = 1 ] || [ "$want_desktop" = 1 ]; then mode=codex
+  else mode=gemini; fi
+  MULTI=1
+  install_proxy "$mode"
+
+  if [ "$want_claude" = 1 ]; then setup_claude && claude_rc=0 || claude_rc=$?; fi
+  if [ "$want_codex" = 1 ] || [ "$want_desktop" = 1 ]; then
+    step "Checking Codex models through Copilot's Responses API"
+    select_codex_models
+  fi
+  if [ "$want_codex" = 1 ]; then
+    step "Setting up Codex CLI (GitHub Copilot via Responses API)"
+    setup_codex_cli && codex_rc=0 || codex_rc=$?
+  fi
+  if [ "$want_desktop" = 1 ]; then
+    setup_codex_desktop && desktop_rc=0 || desktop_rc=$?
+  fi
+  if [ "$want_agy" = 1 ]; then setup_antigravity && agy_rc=0 || agy_rc=$?; fi
+
+  step "All set"
+  if [ -n "$claude_rc" ]; then
+    ok "Claude Code:        open a NEW terminal and run: ${B}claude${X}"
+    [ "$claude_rc" -eq 0 ] || { warn "  (its self-test did not pass; see above)"; rc=1; }
+  fi
+  if [ -n "$codex_rc" ]; then
+    ok "Codex CLI:          run: ${B}codex --profile copilot${X}"
+    [ "$codex_rc" -eq 0 ] || { warn "  (its self-test did not pass; see above)"; rc=1; }
+  fi
+  if [ -n "$desktop_rc" ]; then
+    ok "Codex app:          fully quit and reopen it (undo: bash install.sh --restore-codex-desktop)"
+    [ "$desktop_rc" -eq 0 ] || { warn "  (approval self-test not verified; see above)"; rc=1; }
+  fi
+  if [ -n "$agy_rc" ]; then
+    if [ "${AGY_LAUNCHER_MADE:-0}" = 1 ]; then ok "Antigravity app:   open ${B}$AGY_APP_NAME${X} from ~/Applications"
+    else warn "Antigravity app:   not installed yet; install it, then re-run: bash install.sh --with-antigravity"; fi
+    [ "$agy_rc" -eq 0 ] || { warn "  (its self-test did not pass; see above)"; rc=1; }
+  fi
+  say "Health-check anytime: bash install.sh --verify    Remove everything: bash install.sh --uninstall"
+  return "$rc"
+}
+
+do_menu() {
+  local rc=0
+  menu_select || rc=$?
+  case "$rc" in
+    0) do_setup "${PICKS[@]}" ;;
+    2) say "No terminal to ask on (non-interactive), so installing the default: Claude Code."
+       say "Pick others with: bash install.sh --with-codex | --with-codex-desktop | --with-antigravity"
+       do_install ;;
+    *) say "Nothing installed." ;;
+  esac
+}
+
 # CLI dispatch (also the boundary used by offline tests).
 COMMAND="${1:-}"
 [ "$#" -eq 0 ] || shift
@@ -2546,7 +2738,8 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 case "$COMMAND" in
-  ""|install)   do_install ;;
+  "")           do_menu ;;
+  install)      do_install ;;   # no menu: Claude Code only
   --with-codex|with-codex) do_with_codex ;;
   --with-codex-desktop|with-codex-desktop) do_with_codex_desktop ;;
   --with-antigravity|with-antigravity) do_with_antigravity ;;

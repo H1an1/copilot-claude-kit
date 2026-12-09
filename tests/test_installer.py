@@ -19,7 +19,8 @@ class InstallerTests(unittest.TestCase):
         self.home = Path(self.tmp.name)
         self.lib = self.home / 'functions.sh'
         self.lib.write_text(LIB)
-        self.env = dict(os.environ, HOME=str(self.home), CODEX_HOME=str(self.home / '.codex'))
+        # CCK_MENU_TTY points the menu at a file; a missing file means "no terminal".
+        self.env = dict(os.environ, HOME=str(self.home), CODEX_HOME=str(self.home / '.codex'), CCK_MENU_TTY=str(self.home / 'no-tty'))
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -90,7 +91,7 @@ enabled = false
         choices=self.run_shell('printf "%s\\n" "${CODEX_MODEL_CHOICES[@]}"').stdout.split()
         self.assertNotIn('gpt-5.6-terra',choices)
         self.assertNotIn('gpt-5.5',choices)
-        script=SOURCE.replace('case "$COMMAND" in\n  ""|install)','echo "parsed:$CODEX_DESKTOP_MODEL"; exit 0\ncase "$COMMAND" in\n  ""|install)')
+        script=SOURCE.replace('case "$COMMAND" in\n  "")','echo "parsed:$CODEX_DESKTOP_MODEL"; exit 0\ncase "$COMMAND" in\n  "")')
         r=subprocess.run(['bash','-c',script,'install.sh','--with-codex-desktop','--codex-model','gpt-5.6-terra'],
                          env=self.env,capture_output=True,text=True,timeout=30)
         self.assertEqual(r.returncode,0,r.stderr)
@@ -136,7 +137,7 @@ enabled = false
         for model in ['gpt-6.2-astra','gpt-6.2-sol','gpt-6.1-sol','gpt-6.1-terra','gpt-6-luna','gpt-5.3-codex','gpt-5.6-luna','gpt-5.6-sol-fast']:
             self.assertIn(model,choices)
             # Stop right after argument parsing: never reach an install step.
-            script=SOURCE.replace('case "$COMMAND" in\n  ""|install)','echo "parsed:$CODEX_DESKTOP_MODEL"; exit 0\ncase "$COMMAND" in\n  ""|install)')
+            script=SOURCE.replace('case "$COMMAND" in\n  "")','echo "parsed:$CODEX_DESKTOP_MODEL"; exit 0\ncase "$COMMAND" in\n  "")')
             self.assertNotEqual(script,SOURCE)
             r=subprocess.run(['bash','-c',script,'install.sh','--with-codex','--codex-model',model],
                              env=self.env,capture_output=True,text=True,timeout=30)
@@ -264,7 +265,8 @@ do_with_codex''')
         self.run_shell(self.combined_stubs()+'do_install')
         self.assertTrue((self.home/'.claude/settings.json').exists())
         self.assertFalse((self.home/'.codex/config.toml').exists())
-        self.assertEqual((self.home/'.copilot-api/watchdog-mode').read_text().strip(),'claude')
+        # Codex CLI was already there, so the watchdog now covers both.
+        self.assertEqual((self.home/'.copilot-api/watchdog-mode').read_text().strip(),'combined')
 
     def test_combined_watchdog_probes_both_even_if_first_fails(self):
         source=SOURCE.split("<<'WATCHDOG_EOF'\n")[1].split('\nWATCHDOG_EOF')[0]
@@ -655,9 +657,15 @@ esac
             self.assertEqual((kit / 'watchdog-mode').read_text().strip(), mode)
             self.assertEqual((kit / 'gemini-model').read_text().strip(), 'gemini-4-neon')
         # A Claude/Codex install afterwards must not drop Gemini coverage (it never touches gemini-model).
-        self.run_shell('write_watchdog_mode gemini\nwrite_watchdog_mode claude')
+        (kit / 'watchdog-mode').write_text('gemini\n')
+        self.run_shell('write_watchdog_mode claude')
         self.assertEqual((kit / 'watchdog-mode').read_text().strip(), 'claude')
         self.assertTrue((kit / 'gemini-model').exists())
+        # Installs add to what is there instead of replacing it.
+        self.run_shell('write_watchdog_mode codex')
+        self.assertEqual((kit / 'watchdog-mode').read_text().strip(), 'combined')
+        self.run_shell('write_watchdog_mode gemini')
+        self.assertEqual((kit / 'watchdog-mode').read_text().strip(), 'combined')
 
     def test_antigravity_uninstall_removes_launcher_wrapper_marker_and_leaves_user_config(self):
         self.agy_env()
@@ -750,6 +758,143 @@ esac
         self.assertNotIn('generateContent', calls)
         (kicks, _, _), calls = self.gemini_watchdog('gemini', 'gemini-old', '"models/gemini-4-neon"')
         self.assertEqual(kicks, ''); self.assertIn('models/gemini-4-neon:generateContent', calls)
+
+    # ----- interactive menu (plain `bash install.sh`) -------------------------
+    def menu_run(self, text, extra='', ok=True, with_app=True):
+        """Run do_menu with `text` as the terminal input (CCK_MENU_TTY override)."""
+        app = self.agy_env()
+        if not with_app: shutil.rmtree(app)
+        (self.home / 'menu-input').write_text(text)
+        self.env['CCK_MENU_TTY'] = str(self.home / 'menu-input')
+        return self.run_shell('export PATH="$HOME/bin:$PATH"\n' + self.combined_stubs() +
+                              'codex_smoke_test() { return 0; }\nclaude_models_available() { return 0; }\n' + extra + '\ndo_menu', ok=ok)
+
+    def written(self):
+        h = self.home
+        return {
+            'claude': (h / '.claude/settings.json').exists(),
+            'codex_cli': (h / '.codex/copilot.config.toml').exists(),
+            'codex_app': (h / '.codex/config.toml').exists(),
+            'agy': self.launcher().exists(),
+            'mode': (h / '.copilot-api/watchdog-mode').read_text().strip() if (h / '.copilot-api/watchdog-mode').exists() else None,
+        }
+
+    def test_menu_multi_select_configures_exactly_the_picked_harnesses(self):
+        r = self.menu_run('1 3 4\n\n')
+        self.assertEqual(self.written(), {'claude': True, 'codex_cli': False, 'codex_app': True, 'agy': True, 'mode': 'combined'})
+        self.assertIn('Setting up: Claude Code, Codex app (Desktop), Antigravity app. Continue? [Y/n]', r.stdout)
+        self.assertIn('1) Claude Code', r.stdout); self.assertIn('4) Antigravity app', r.stdout)
+        self.assertIn('All set', r.stdout)
+        self.assertIn('open a NEW terminal and run: claude', r.stdout)
+        self.assertIn('fully quit and reopen it', r.stdout)
+        self.assertIn('open Antigravity (Copilot) from ~/Applications', r.stdout)
+        self.assertNotIn('codex --profile copilot', r.stdout.split('All set')[1])
+        self.assertTrue((self.home / '.copilot-api/gemini-model').exists())
+
+    def test_menu_single_picks_touch_nothing_else(self):
+        cases = {
+            '1': {'claude': True, 'codex_cli': False, 'codex_app': False, 'agy': False, 'mode': 'claude'},
+            '2': {'claude': False, 'codex_cli': True, 'codex_app': False, 'agy': False, 'mode': 'codex'},
+            '3': {'claude': False, 'codex_cli': False, 'codex_app': True, 'agy': False, 'mode': 'codex'},
+            '4': {'claude': False, 'codex_cli': False, 'codex_app': False, 'agy': True, 'mode': 'gemini'},
+            '1 2': {'claude': True, 'codex_cli': True, 'codex_app': False, 'agy': False, 'mode': 'combined'},
+        }
+        for pick, expected in cases.items():
+            shutil.rmtree(self.home, ignore_errors=True); self.home.mkdir()
+            self.lib.write_text(LIB)
+            self.menu_run(pick + '\ny\n')
+            self.assertEqual(self.written(), expected, pick)
+            if pick == '4':  # not even the directories
+                self.assertFalse((self.home / '.claude').exists()); self.assertFalse((self.home / '.codex').exists())
+
+    def test_menu_leaves_unpicked_existing_config_byte_for_byte(self):
+        (self.home / '.claude').mkdir(); (self.home / '.claude/settings.json').write_text('{"theme":"dark"}')
+        (self.home / '.codex').mkdir(); (self.home / '.codex/config.toml').write_text('model = "mine"\n')
+        self.menu_run('4\n\n')
+        self.assertEqual((self.home / '.claude/settings.json').read_text(), '{"theme":"dark"}')
+        self.assertEqual((self.home / '.codex/config.toml').read_text(), 'model = "mine"\n')
+        self.assertEqual(sorted(p.name for p in (self.home / '.codex').iterdir()), ['config.toml'])
+        # Picking only Claude Code leaves Codex alone, and vice versa.
+        self.menu_run('1\n\n')
+        self.assertEqual((self.home / '.codex/config.toml').read_text(), 'model = "mine"\n')
+        self.assertEqual(sorted(p.name for p in (self.home / '.codex').iterdir()), ['config.toml'])
+
+    def test_menu_watchdog_covers_picked_plus_already_installed(self):
+        kit = self.home / '.copilot-api'; kit.mkdir()
+        (kit / 'watchdog-mode').write_text('codex\n')
+        self.menu_run('1\n\n')
+        self.assertEqual(self.written()['mode'], 'combined')
+        self.assertFalse((self.home / '.codex/copilot.config.toml').exists())  # picked Claude only: no Codex files
+        (kit / 'watchdog-mode').write_text('combined\n')
+        self.menu_run('4\n\n')
+        self.assertEqual(self.written()['mode'], 'combined')
+
+    def test_menu_runs_smoke_tests_only_for_what_was_picked(self):
+        extra = '''smoke_test() { echo claude >> "$HOME/ran"; }
+codex_smoke_test() { echo codex >> "$HOME/ran"; }
+codex_desktop_tool_test() { echo desktop >> "$HOME/ran"; }
+codex_approval_test() { echo approval >> "$HOME/ran"; }
+gemini_smoke_test() { echo gemini >> "$HOME/ran"; }
+'''
+        self.menu_run('2\n\n', extra=extra)
+        self.assertEqual((self.home / 'ran').read_text().split(), ['codex'])
+        (self.home / 'ran').unlink()
+        self.menu_run('1 4\n\n', extra=extra)
+        self.assertEqual((self.home / 'ran').read_text().split(), ['claude', 'gemini'])
+
+    def test_menu_validates_input_asks_again_and_deduplicates(self):
+        r = self.menu_run('\nx\n5\n13\n1 1,2 2\nn\n3\n\n')
+        self.assertIn('Nothing entered', r.stdout)
+        self.assertIn('Not understood: "x"', r.stdout)
+        self.assertIn('There is no option 5', r.stdout)
+        self.assertIn('Not understood: "13"', r.stdout)
+        self.assertIn('Setting up: Claude Code, Codex CLI. Continue? [Y/n]', r.stdout)  # deduped, menu order
+        self.assertIn('Setting up: Codex app (Desktop). Continue? [Y/n]', r.stdout)      # "n" re-asks
+        self.assertEqual(self.written(), {'claude': False, 'codex_cli': False, 'codex_app': True, 'agy': False, 'mode': 'codex'})
+
+    def test_menu_quit_and_closed_input_install_nothing(self):
+        for text in ['q\n', '1\nn\nq\n', '1 2\n', '']:
+            r = self.menu_run(text)
+            self.assertIn('Nothing installed.', r.stdout, text)
+            self.assertFalse((self.home / '.copilot-api').exists(), text)
+            self.assertFalse((self.home / '.claude').exists(), text)
+
+    def test_menu_without_a_terminal_falls_back_to_the_default_install_and_says_so(self):
+        self.agy_env()
+        self.env['CCK_MENU_TTY'] = str(self.home / 'no-such-tty')
+        r = self.run_shell('export PATH="$HOME/bin:$PATH"\n' + self.combined_stubs() + 'claude_models_available() { return 0; }\ndo_menu')
+        self.assertIn('No terminal to ask on (non-interactive), so installing the default: Claude Code.', r.stdout)
+        self.assertEqual(self.written(), {'claude': True, 'codex_cli': False, 'codex_app': False, 'agy': False, 'mode': 'claude'})
+
+    def test_menu_missing_antigravity_app_is_reported_in_the_summary(self):
+        r = self.menu_run('1 4\n\n', with_app=False)
+        self.assertIn('Antigravity app:   not installed yet', r.stdout)
+        self.assertTrue(self.written()['claude']); self.assertFalse(self.written()['agy'])
+
+    def test_explicit_flags_and_commands_never_show_the_menu(self):
+        stubs = ''.join(f'{fn}() {{ echo "ran:{fn}"; }}\n' for fn in
+                        ['do_menu', 'do_install', 'do_with_codex', 'do_with_codex_desktop', 'do_with_antigravity',
+                         'do_restore_codex_desktop', 'do_verify', 'do_uninstall'])
+        script = SOURCE.replace('# CLI dispatch', stubs + '# CLI dispatch', 1)
+        for args, expect in [([], 'do_menu'), (['install'], 'do_install'), (['--with-codex'], 'do_with_codex'),
+                             (['--with-codex-desktop', '--codex-model', 'gpt-6.1-sol'], 'do_with_codex_desktop'),
+                             (['--with-antigravity'], 'do_with_antigravity'), (['--verify'], 'do_verify'),
+                             (['--uninstall'], 'do_uninstall'), (['--restore-codex-desktop'], 'do_restore_codex_desktop')]:
+            r = subprocess.run(['bash', '-c', script, 'install.sh', *args], env=self.env, capture_output=True, text=True, timeout=30)
+            self.assertEqual(r.stdout.strip(), f'ran:{expect}', (args, r.stderr))
+
+    def test_verify_accepts_claude_plus_codex_cli_without_desktop_config(self):
+        self.menu_run('1 2\n\n')
+        r = self.run_shell(self.verify_stubs() + 'claude_models_available() { return 0; }\nsmoke_test() { return 0; }\ncodex_smoke_test() { return 0; }\ndo_verify')
+        self.assertIn('Claude Messages + Codex Responses', r.stdout)
+        self.assertNotIn('missing its Codex configuration', r.stdout + r.stderr)
+
+    def test_restore_desktop_keeps_codex_cli_coverage(self):
+        self.menu_run('1 2 3\n\n')
+        self.assertEqual(self.written()['mode'], 'combined')
+        self.run_shell('need_macos() { return 0; }\ndo_restore_codex_desktop')
+        self.assertEqual(self.written()['mode'], 'combined')     # the CLI profile still needs the Codex probe
+        self.assertTrue((self.home / '.codex/copilot.config.toml').exists())
 
     def test_cli_profile(self):
         self.run_shell('CODEX_DESKTOP_MODEL=gpt-5.6-sol; write_codex_profile')

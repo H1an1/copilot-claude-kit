@@ -1,7 +1,8 @@
 # Claude on Copilot — one-line installer
 
-Run **Claude Code** (and Claude Desktop's built-in Claude Code) on **GitHub
-Copilot's** models, fully in the background. Type `claude`, it just works — no
+Run **Claude Code** (and Claude Desktop's built-in Claude Code), plus optionally
+the Codex CLI/app and the Antigravity app, on **GitHub Copilot's** models, fully
+in the background. Type `claude`, it just works — no
 visible window, no manual start, survives reboot. Model-id quirks that normally
 cause `400` errors are fixed automatically.
 
@@ -13,17 +14,49 @@ Paste this into a macOS Terminal and press Return:
 curl -fsSL https://raw.githubusercontent.com/H1an1/copilot-claude-kit/main/install.sh | bash
 ```
 
-It will walk you through everything. The **one** manual step is a quick GitHub
-authorization in your browser (it shows you a code and a link). When it finishes:
+It asks what you want to set up. Pick one or more by number and press Enter:
 
-```sh
-claude        # in a NEW terminal window
+```
+What do you want to set up on GitHub Copilot?
+
+  1) Claude Code            (the claude CLI and Claude Desktop's Claude Code)
+  2) Codex CLI              (codex --profile copilot)
+  3) Codex app (Desktop)    (changes your global Codex model/provider; undo: --restore-codex-desktop)
+  4) Antigravity app        (Gemini 4 Neon; adds "Antigravity (Copilot)" to ~/Applications)
+
+Pick one or more by number, e.g. 1 3 4, then press Enter (q to quit).
 ```
 
-That's it.
+The proxy, the GitHub login and the watchdog are set up once and shared. Only
+what you picked is configured: your other tools, `~/.codex` and
+`~/.claude/settings.json` are left alone unless you chose them. The **one**
+manual step is a quick GitHub authorization in your browser (it shows you a code
+and a link). Afterwards:
+
+- **Claude Code:** `claude` in a NEW terminal window.
+- **Codex CLI:** `codex --profile copilot`.
+- **Codex app:** fully quit and reopen it.
+- **Antigravity:** open **Antigravity (Copilot)** from `~/Applications`.
+
+If there is no terminal to ask on (CI, scripts), it installs the default, Claude
+Code, and says so. Re-running is safe; it repairs and adds whatever you pick.
 
 > **Don't want to pipe to bash?** Download `install.sh`, read it, then run
 > `bash install.sh`. It's a single self-contained script.
+
+## Advanced: flags (skip the menu)
+
+Any flag skips the menu, so existing commands keep working. To pass one through
+the one-liner: `curl -fsSL …/install.sh | bash -s -- --with-codex`.
+
+| Command | Does |
+| --- | --- |
+| `bash install.sh install` | Claude Code only, no menu |
+| `--with-codex` | Codex CLI profile only (`codex --profile copilot`) |
+| `--with-codex-desktop [--codex-model ID]` | Claude Code + Codex Desktop (the menu's option 3 alone doesn't touch Claude) |
+| `--restore-codex-desktop` | undo only the Codex Desktop change |
+| `--with-antigravity` | the Antigravity app only |
+| `--verify` / `--uninstall` | health check / remove everything it created |
 
 ## Claude Opus 5.5
 
