@@ -22,7 +22,7 @@ What do you want to set up on GitHub Copilot?
   1) Claude Code            (the claude CLI and Claude Desktop's Claude Code)
   2) Codex CLI              (codex --profile copilot)
   3) Codex app (Desktop)    (changes your global Codex model/provider; undo: --restore-codex-desktop)
-  4) Antigravity app        (Gemini 4 Neon; adds "Antigravity (Copilot)" to ~/Applications)
+  4) Antigravity app        (Gemini 4 Neon via Copilot; replaces Google sign-in in Antigravity until uninstall)
 
 Pick one or more by number, e.g. 1 3 4, then press Enter (q to quit).
 ```
@@ -36,7 +36,7 @@ and a link). Afterwards:
 - **Claude Code:** `claude` in a NEW terminal window.
 - **Codex CLI:** `codex --profile copilot`.
 - **Codex app:** fully quit and reopen it.
-- **Antigravity:** open **Antigravity (Copilot)** from `~/Applications`.
+- **Antigravity:** quit and reopen Antigravity (it now uses Copilot; see below).
 
 If there is no terminal to ask on (CI, scripts), it installs the default, Claude
 Code, and says so. Re-running is safe; it repairs and adds whatever you pick.
@@ -55,7 +55,7 @@ the one-liner: `curl -fsSL …/install.sh | bash -s -- --with-codex`.
 | `--with-codex` | Codex CLI profile only (`codex --profile copilot`) |
 | `--with-codex-desktop [--codex-model ID]` | Claude Code + Codex Desktop (the menu's option 3 alone doesn't touch Claude) |
 | `--restore-codex-desktop` | undo only the Codex Desktop change |
-| `--with-antigravity` | the Antigravity app only |
+| `--with-antigravity` | the Antigravity app only (writes its admin settings file; needs sudo once) |
 | `--verify` / `--uninstall` | health check / remove everything it created |
 
 ## Claude Opus 5.5
@@ -289,20 +289,23 @@ untouched — it's a `--profile` overlay.
 
 ## Antigravity (optional — Gemini 4 Neon via Copilot)
 
+Pick **4** in the menu, or run:
+
 ```sh
 curl -fsSL https://raw.githubusercontent.com/H1an1/copilot-claude-kit/main/install.sh | bash -s -- --with-antigravity
 ```
 
-This sets up the same local proxy and adds a Gemini API surface to it, then
-creates **Antigravity (Copilot)** in `~/Applications`. Open that app instead of
-the normal Antigravity (the normal icon stays the Google sign-in version). It
-launches the real `Antigravity.app` against the proxy through Antigravity's
-documented Enterprise Gateway variables, with no Google sign-in, in its own
-profile folder. It never touches `~/.claude` or `~/.codex`, and an existing
-Claude/Codex install keeps working as it was. Install Antigravity first; if it
-is missing the script says so and you can re-run it afterwards. If the `agy` CLI
-is on your `PATH` it also writes an optional `~/.local/bin/agy-copilot`.
-`--verify` checks it and `--uninstall` removes the launcher.
+This sets up the same local proxy, adds a Gemini API surface to it, and points
+the **regular Antigravity app** at it through Antigravity's Enterprise Gateway
+settings (`/Library/Application Support/Antigravity/admin_settings.json`, which
+needs your Mac password once). Quit and reopen Antigravity afterwards. **While
+this is installed Antigravity uses Copilot's Gemini and skips Google sign-in, so
+your Google-account models are not available**; `--uninstall` removes our keys
+(or the file, if only ours are in it) and Google sign-in is back. An existing
+file is merged, not replaced, and its original is kept as
+`admin_settings.json.cck-backup`. It never touches `~/.claude` or `~/.codex`. If
+the `agy` CLI is on your `PATH` it also writes an optional
+`~/.local/bin/agy-copilot`; `--verify` checks the file and a Gemini round trip.
 
 ## Limitations
 
@@ -381,11 +384,11 @@ bash install.sh --verify      # health check (doctor)
 bash install.sh --uninstall   # remove everything it created (clean revert)
 bash install.sh               # re-run anytime to repair; it's idempotent
 bash install.sh --restore-codex-desktop # undo only the Desktop switch
-bash install.sh --with-antigravity      # Antigravity (Copilot) app, see above
+bash install.sh --with-antigravity      # point the Antigravity app at Copilot, see above
 ```
 
-`--uninstall` removes the services, the normalizer and watchdog scripts, the
-`Antigravity (Copilot)` launcher, and the keys it added to `settings.json`
+`--uninstall` removes the services, the normalizer and watchdog scripts, Antigravity's
+Copilot gateway settings (asks for sudo), and the keys it added to `settings.json`
 (backing the file up first, and leaving the file alone if it has none). It leaves the
 `copilot-api` npm package and your Copilot token in place; it prints the two
 commands to remove those if you want a full wipe.

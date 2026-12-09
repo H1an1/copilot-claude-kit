@@ -25,6 +25,12 @@ class InstallerTests(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
+    def run_script(self, script, *args):
+        # The whole installer no longer fits in one `bash -c` argument, so run it from a file.
+        path = self.home / 'install-under-test.sh'
+        path.write_text(script)
+        return subprocess.run(['bash', str(path), *args], env=self.env, capture_output=True, text=True, timeout=30)
+
     def run_shell(self, code, ok=True):
         result = subprocess.run(['bash', '-c', 'source "$1"\n' + code, '_', str(self.lib)],
                                 env=self.env, text=True, capture_output=True, timeout=75)
@@ -92,14 +98,12 @@ enabled = false
         self.assertNotIn('gpt-5.6-terra',choices)
         self.assertNotIn('gpt-5.5',choices)
         script=SOURCE.replace('case "$COMMAND" in\n  "")','echo "parsed:$CODEX_DESKTOP_MODEL"; exit 0\ncase "$COMMAND" in\n  "")')
-        r=subprocess.run(['bash','-c',script,'install.sh','--with-codex-desktop','--codex-model','gpt-5.6-terra'],
-                         env=self.env,capture_output=True,text=True,timeout=30)
+        r=self.run_script(script,'--with-codex-desktop','--codex-model','gpt-5.6-terra')
         self.assertEqual(r.returncode,0,r.stderr)
         self.assertIn('deprecated by GitHub Copilot on 2026-11-16',r.stdout)
         self.assertIn('gpt-6.1-sol',r.stdout)
         self.assertEqual(r.stdout.strip().splitlines()[-1],'parsed:gpt-5.6-terra')
-        r=subprocess.run(['bash','-c',script,'install.sh','--with-codex-desktop','--codex-model','gpt-5.5'],
-                         env=self.env,capture_output=True,text=True,timeout=30)
+        r=self.run_script(script,'--with-codex-desktop','--codex-model','gpt-5.5')
         self.assertEqual(r.returncode,0,r.stderr)
         self.assertIn('deprecated by GitHub Copilot on 2026-10-19',r.stdout)
         self.assertIn('gpt-6.1-sol',r.stdout)
@@ -139,8 +143,7 @@ enabled = false
             # Stop right after argument parsing: never reach an install step.
             script=SOURCE.replace('case "$COMMAND" in\n  "")','echo "parsed:$CODEX_DESKTOP_MODEL"; exit 0\ncase "$COMMAND" in\n  "")')
             self.assertNotEqual(script,SOURCE)
-            r=subprocess.run(['bash','-c',script,'install.sh','--with-codex','--codex-model',model],
-                             env=self.env,capture_output=True,text=True,timeout=30)
+            r=self.run_script(script,'--with-codex','--codex-model',model)
             self.assertEqual(r.stdout.strip(),f'parsed:{model}',r.stderr)
         r=subprocess.run(['bash',str(ROOT/'install.sh'),'--with-codex','--codex-model','gpt-4o'],
                          env=self.env,capture_output=True,text=True,timeout=30)
@@ -542,8 +545,8 @@ case "$args" in *responses*) echo '{"status":"completed","output":[]}' ;; *) ech
         self.assertIn('re-auth',notes)
 
     # ----- Antigravity: bash install.sh --with-antigravity -------------------
-    def agy_env(self, models='"models/gemini-4-neon","models/gemini-3.1-pro-preview"', answer='pong'):
-        """Fake curl for the Gemini API on :4142, and a fake Antigravity.app."""
+    def agy_env(self, models='"models/gemini-4-neon","models/gemini-3.1-pro-preview"', answer='pong', app=True):
+        """Fake curl for the Gemini API on :4142, a fake Antigravity.app, a logging fake sudo and a temp admin file."""
         bin_ = self.home / 'bin'; bin_.mkdir(exist_ok=True)
         (bin_ / 'curl').write_text("""#!/usr/bin/env bash
 case "$*" in
@@ -553,85 +556,152 @@ case "$*" in
 esac
 """ % (answer, models))
         (bin_ / 'curl').chmod(0o755)
-        app = self.home / 'Applications' / 'Antigravity.app'
-        (app / 'Contents/MacOS').mkdir(parents=True, exist_ok=True); (app / 'Contents/Resources').mkdir(parents=True, exist_ok=True)
-        (app / 'Contents/Info.plist').write_text("""<?xml version="1.0" encoding="UTF-8"?>
-<plist version="1.0"><dict>
-<key>CFBundleExecutable</key>
-<string>Electron</string>
-<key>CFBundleIconFile</key>
-<string>icon</string>
-</dict></plist>""")
-        (app / 'Contents/MacOS/Electron').write_text('#!/bin/sh\necho "URL=$AGY_LLM_GATEWAY_URL KEY=$AGY_LLM_GATEWAY_API_KEY PROTO=$AGY_LLM_GATEWAY_WIRE_PROTOCOL MODELS=$AGY_LLM_GATEWAY_MODELS ARGS=$*"\n')
-        (app / 'Contents/MacOS/Electron').chmod(0o755)
-        (app / 'Contents/Resources/icon.icns').write_bytes(b'icns-bytes')
-        return app
+        # CCK_SUDO stands in for sudo: log the call, then run it (as the test user, on temp paths).
+        (bin_ / 'fake-sudo').write_text('#!/bin/sh\necho "sudo $*" >> "$HOME/sudo.log"\nexec "$@"\n')
+        (bin_ / 'fake-sudo').chmod(0o755)
+        self.env['CCK_SUDO'] = str(bin_ / 'fake-sudo')
+        self.env['ANTIGRAVITY_ADMIN_FILE'] = str(self.admin_file())
+        appdir = self.home / 'Applications' / 'Antigravity.app'
+        if app:
+            (appdir / 'Contents/MacOS').mkdir(parents=True, exist_ok=True)
+            (appdir / 'Contents/Info.plist').write_text('<plist><dict><key>CFBundleExecutable</key><string>Antigravity</string></dict></plist>')
+        return appdir
+
+    def admin_file(self):
+        return self.home / 'admin-root/Antigravity/admin_settings.json'
+
+    def admin(self):
+        return json.loads(self.admin_file().read_text())
+
+    def sudo_log(self):
+        p = self.home / 'sudo.log'
+        return p.read_text() if p.exists() else ''
 
     def agy_install(self, extra='', ok=True):
         return self.run_shell('export PATH="$HOME/bin:$PATH"\n' + self.combined_stubs() + '\n' + extra + '\ndo_with_antigravity', ok=ok)
 
-    def launcher(self):
-        return self.home / 'Applications/Antigravity (Copilot).app'
+    def old_launcher(self, ours=True):
+        exe = self.home / 'Applications/Antigravity (Copilot).app/Contents/MacOS/antigravity-copilot'
+        exe.parent.mkdir(parents=True)
+        exe.write_text('#!/bin/sh\n# Written by copilot-claude-kit (bash install.sh --with-antigravity).\n' if ours else '#!/bin/sh\n# user made\n')
+        return exe.parent.parent.parent
 
-    def test_antigravity_install_builds_launcher_and_never_touches_claude_or_codex(self):
+    EXPECTED_ADMIN = {
+        'gateway': {'enabled': True, 'url': 'http://127.0.0.1:4142', 'apiKey': 'copilot', 'wireProtocol': 'genai'},
+        'models': {'defaultModelId': 'gemini-4-neon', 'list': [{'modelId': 'gemini-4-neon'}]},
+    }
+
+    def test_antigravity_install_writes_the_admin_file_and_never_touches_claude_or_codex(self):
         self.agy_env()
         # Pre-existing, unrelated user config must survive byte for byte.
         (self.home / '.claude').mkdir(); (self.home / '.claude/settings.json').write_text('{"theme":"dark"}')
         (self.home / '.codex').mkdir(); (self.home / '.codex/config.toml').write_text('model = "mine"\n')
         # Make sure no agy CLI from the machine running the tests is on PATH.
-        r = self.agy_install(extra='PATH="$(printf %s "$PATH" | tr : "\\n" | while read -r d; do [ -x "$d/agy" ] || printf "%s:" "$d"; done)"')
+        r = self.agy_install(extra='PATH="$(printf %s "$PATH" | tr : "\\\\n" | while read -r d; do [ -x "$d/agy" ] || printf "%s:" "$d"; done)"')
         self.assertEqual((self.home / '.claude/settings.json').read_text(), '{"theme":"dark"}')
         self.assertEqual((self.home / '.codex/config.toml').read_text(), 'model = "mine"\n')
         self.assertEqual(sorted(p.name for p in (self.home / '.claude').iterdir()), ['settings.json'])
         self.assertEqual(sorted(p.name for p in (self.home / '.codex').iterdir()), ['config.toml'])
         self.assertEqual((self.home / '.copilot-api/watchdog-mode').read_text().strip(), 'gemini')
         self.assertEqual((self.home / '.copilot-api/gemini-model').read_text().strip(), 'gemini-4-neon')
-        app = self.launcher()
-        info = plistlib.loads((app / 'Contents/Info.plist').read_bytes())
-        self.assertEqual(info['CFBundleExecutable'], 'antigravity-copilot')
-        self.assertEqual(info['CFBundleDisplayName'], 'Antigravity (Copilot)')
-        self.assertEqual(info['CFBundleIconFile'], 'AppIcon')
-        self.assertEqual((app / 'Contents/Resources/AppIcon.icns').read_bytes(), b'icns-bytes')
-        # Run the launcher: it must exec the real binary with the gateway env.
-        out = subprocess.run([str(app / 'Contents/MacOS/antigravity-copilot'), '--foo'], env=self.env,
-                             text=True, capture_output=True, timeout=20)
-        self.assertEqual(out.returncode, 0, out.stderr)
-        self.assertIn('URL=http://127.0.0.1:4142 KEY=copilot PROTO=genai MODELS=gemini-4-neon', out.stdout)
-        self.assertIn(f'--user-data-dir={self.home}/Library/Application Support/Antigravity (Copilot) --foo', out.stdout)
-        self.assertIn('Open "Antigravity (Copilot)" from ~/Applications', r.stdout)
+        # The Enterprise Gateway config Antigravity reads from admin_settings.json.
+        self.assertEqual(self.admin(), self.EXPECTED_ADMIN)
+        self.assertEqual(self.admin_file().stat().st_mode & 0o777, 0o644)
+        self.assertIn(f'install -m 644', self.sudo_log())
+        self.assertFalse((self.home / 'Applications/Antigravity (Copilot).app').exists())  # no launcher any more
+        self.assertIn("needs your Mac password once to write Antigravity's settings file", r.stdout)
+        self.assertLess(r.stdout.index('needs your Mac password'), r.stdout.index('wrote '))
+        self.assertIn('Quit and reopen Antigravity', r.stdout)
+        self.assertIn('Google sign-in is replaced until', r.stdout)
         self.assertFalse((self.home / '.local/bin/agy-copilot').exists())  # no agy on PATH
 
     def test_antigravity_falls_back_to_the_served_gemini_model(self):
         self.agy_env(models='"models/gemini-3.1-pro-preview"')
         self.agy_install()
         self.assertEqual((self.home / '.copilot-api/gemini-model').read_text().strip(), 'gemini-3.1-pro-preview')
-        launcher = (self.launcher() / 'Contents/MacOS/antigravity-copilot').read_text()
-        self.assertIn('AGY_LLM_GATEWAY_MODELS="gemini-3.1-pro-preview"', launcher)
+        self.assertEqual(self.admin()['models'], {'defaultModelId': 'gemini-3.1-pro-preview', 'list': [{'modelId': 'gemini-3.1-pro-preview'}]})
+        self.assertEqual(self.admin()['gateway']['url'], 'http://127.0.0.1:4142')
 
-    def test_antigravity_missing_app_warns_but_still_sets_up_the_proxy(self):
-        app = self.agy_env()
-        shutil.rmtree(app)
+    def test_antigravity_missing_app_warns_but_still_sets_up_proxy_and_settings(self):
+        self.agy_env(app=False)
         r = self.agy_install()
         self.assertIn('Antigravity.app not found', r.stdout)
         self.assertIn('https://antigravity.google/download', r.stdout)
         self.assertEqual((self.home / '.copilot-api/watchdog-mode').read_text().strip(), 'gemini')
         self.assertTrue((self.home / '.copilot-api/watchdog.sh').exists())
-        self.assertFalse(self.launcher().exists())
+        self.assertEqual(self.admin(), self.EXPECTED_ADMIN)
 
-    def test_antigravity_app_in_a_custom_location_is_found_via_cfbundleexecutable(self):
-        app = self.agy_env()
-        moved = self.home / 'elsewhere/Antigravity.app'; moved.parent.mkdir()
-        app.rename(moved)
-        self.agy_install(extra=f'export ANTIGRAVITY_APP="{moved}"')
-        launcher = (self.launcher() / 'Contents/MacOS/antigravity-copilot').read_text()
-        self.assertIn(f'REAL="{moved}/Contents/MacOS/Electron"', launcher)
+    def test_antigravity_merges_only_our_keys_into_an_existing_file_and_keeps_a_backup(self):
+        self.agy_env()
+        original = {'caCertPath': '/etc/ssl/x.pem', 'gateway': {'customHeaders': {'X-Team': 'a'}},
+                    'models': {'defaultModelId': 'gemini-old', 'list': [{'modelId': 'gemini-old'}]}}
+        self.admin_file().parent.mkdir(parents=True)
+        self.admin_file().write_text(json.dumps(original, indent=2) + '\n')
+        r = self.agy_install()
+        merged = self.admin()
+        self.assertEqual(merged['caCertPath'], '/etc/ssl/x.pem')
+        self.assertEqual(merged['gateway'], {'customHeaders': {'X-Team': 'a'}, **self.EXPECTED_ADMIN['gateway']})
+        self.assertEqual(merged['models']['defaultModelId'], 'gemini-4-neon')
+        self.assertEqual([m['modelId'] for m in merged['models']['list']], ['gemini-old', 'gemini-4-neon'])
+        backup = self.admin_file().with_name('admin_settings.json.cck-backup')
+        self.assertEqual(json.loads(backup.read_text()), original)
+        self.assertIn('kept your previous file as', r.stdout)
+        # Re-running changes nothing: no sudo call, and the backup still holds the true original.
+        calls = self.sudo_log()
+        r = self.agy_install()
+        self.assertEqual(self.sudo_log(), calls)
+        self.assertEqual(self.admin(), merged)
+        self.assertEqual(json.loads(backup.read_text()), original)
+        self.assertIn('already point at the proxy', r.stdout)
+        # Uninstall takes our keys out again and puts the old default back.
+        self.run_shell('need_macos() { return 0; }\nlaunchctl() { return 0; }\ndo_uninstall')
+        self.assertEqual(self.admin(), original)
+        self.assertFalse(backup.exists())
 
-    def test_antigravity_without_gemini_models_fails_clearly_and_makes_no_launcher(self):
+    def test_antigravity_does_not_overwrite_another_gateway_or_invalid_json(self):
+        self.agy_env()
+        self.admin_file().parent.mkdir(parents=True)
+        other = '{"gateway":{"enabled":true,"url":"https://gw.corp.example","apiKey":"k"}}\n'
+        self.admin_file().write_text(other)
+        r = self.agy_install(ok=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn('already routes Antigravity to another gateway', r.stdout)
+        self.assertEqual(self.admin_file().read_text(), other)
+        self.assertEqual(self.sudo_log(), '')
+        self.assertEqual((self.home / '.copilot-api/watchdog-mode').read_text().strip(), 'gemini')  # proxy still set up
+        self.admin_file().write_text('{not json')
+        r = self.agy_install(ok=False)
+        self.assertIn("isn't valid JSON", r.stdout)
+        self.assertEqual(self.admin_file().read_text(), '{not json')
+
+    def test_antigravity_sudo_failure_leaves_the_proxy_working_and_exits_nonzero(self):
+        self.agy_env()
+        (self.home / 'bin/fake-sudo').write_text('#!/bin/sh\necho "sudo $*" >> "$HOME/sudo.log"\nexit 1\n')
+        r = self.agy_install(ok=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("Couldn't write", r.stdout)
+        self.assertIn('sudo failed or was declined', r.stdout)
+        self.assertIn('The proxy is installed and working', r.stdout)
+        self.assertFalse(self.admin_file().exists())
+        self.assertTrue((self.home / '.copilot-api/watchdog.sh').exists())
+        self.assertEqual((self.home / '.copilot-api/watchdog-mode').read_text().strip(), 'gemini')
+
+    def test_antigravity_removes_our_old_launcher_but_not_a_foreign_one(self):
+        self.agy_env()
+        ours = self.old_launcher()
+        self.agy_install()
+        self.assertFalse(ours.exists())
+        self.assertTrue((self.home / 'Applications/Antigravity.app').exists())  # the real app is never touched
+        foreign = self.old_launcher(ours=False)
+        self.agy_install()
+        self.assertTrue(foreign.exists())
+
+    def test_antigravity_without_gemini_models_fails_clearly_and_writes_no_settings(self):
         self.agy_env(models='')
         r = self.agy_install(ok=False)
         self.assertNotEqual(r.returncode, 0)
         self.assertIn('serves no Gemini model', r.stderr)
-        self.assertFalse(self.launcher().exists())
+        self.assertFalse(self.admin_file().exists())
         self.assertFalse((self.home / '.copilot-api/gemini-model').exists())
 
     def test_antigravity_failed_selftest_is_reported(self):
@@ -667,14 +737,16 @@ esac
         self.run_shell('write_watchdog_mode gemini')
         self.assertEqual((kit / 'watchdog-mode').read_text().strip(), 'combined')
 
-    def test_antigravity_uninstall_removes_launcher_wrapper_marker_and_leaves_user_config(self):
+    def test_antigravity_uninstall_deletes_our_only_file_and_leaves_user_config(self):
         self.agy_env()
         (self.home / 'bin/agy').write_text('#!/bin/sh\n'); (self.home / 'bin/agy').chmod(0o755)
         (self.home / '.claude').mkdir(); (self.home / '.claude/settings.json').write_text('{"env":{"FOO":"1"}}')
         (self.home / '.codex').mkdir(); (self.home / '.codex/config.toml').write_text('model = "mine"\n')
         self.agy_install()
-        self.run_shell('need_macos() { return 0; }\nlaunchctl() { return 0; }\ndo_uninstall')
-        self.assertFalse(self.launcher().exists())
+        self.assertTrue(self.admin_file().exists())
+        r = self.run_shell('need_macos() { return 0; }\nlaunchctl() { return 0; }\ndo_uninstall')
+        self.assertFalse(self.admin_file().exists())
+        self.assertIn('Google sign-in is back in Antigravity', r.stdout)
         self.assertTrue((self.home / 'Applications/Antigravity.app').exists())  # the real app is never touched
         self.assertFalse((self.home / '.local/bin/agy-copilot').exists())
         self.assertFalse((self.home / '.copilot-api/gemini-model').exists())
@@ -682,13 +754,19 @@ esac
         self.assertFalse((self.home / '.claude/settings.json.bak').exists())
         self.assertEqual((self.home / '.codex/config.toml').read_text(), 'model = "mine"\n')
 
-    def test_antigravity_uninstall_keeps_a_foreign_launcher_and_wrapper(self):
-        foreign = self.launcher() / 'Contents/MacOS'; foreign.mkdir(parents=True)
-        (foreign / 'antigravity-copilot').write_text('#!/bin/sh\n# user made\n')
-        (self.home / '.local/bin').mkdir(parents=True); (self.home / '.local/bin/agy-copilot').write_text('mine\n')
+    def test_antigravity_uninstall_without_our_settings_never_asks_for_sudo(self):
+        self.agy_env()
+        ours = self.old_launcher()
+        foreign_wrapper = self.home / '.local/bin/agy-copilot'; foreign_wrapper.parent.mkdir(parents=True)
+        foreign_wrapper.write_text('mine\n')
+        self.admin_file().parent.mkdir(parents=True)
+        other = '{"gateway":{"enabled":true,"url":"https://gw.corp.example"}}\n'
+        self.admin_file().write_text(other)
         self.run_shell('need_macos() { return 0; }\nlaunchctl() { return 0; }\ndo_uninstall')
-        self.assertTrue((foreign / 'antigravity-copilot').exists())
-        self.assertEqual((self.home / '.local/bin/agy-copilot').read_text(), 'mine\n')
+        self.assertEqual(self.admin_file().read_text(), other)
+        self.assertEqual(self.sudo_log(), '')
+        self.assertFalse(ours.exists())            # the old launcher is ours: removed
+        self.assertEqual(foreign_wrapper.read_text(), 'mine\n')
 
     def verify_stubs(self):
         return '''export PATH="$HOME/bin:$PATH"
@@ -698,21 +776,35 @@ plist_binds_loopback() { return 0; }
 is_authed_retry() { return 0; }
 '''
 
-    def test_antigravity_verify_checks_gemini_and_launcher_without_claude_settings(self):
+    def test_antigravity_verify_checks_gemini_and_the_admin_file_without_claude_settings(self):
         self.agy_env()
         self.agy_install()
         r = self.run_shell(self.verify_stubs() + 'do_verify')
         self.assertIn('watchdog mode: Gemini (Antigravity)', r.stdout)
         self.assertIn('Gemini gemini-4-neon round-trip', r.stdout)
-        self.assertIn('launcher present', r.stdout)
-        self.assertNotIn('settings.json', r.stdout + r.stderr)
-        # A missing launcher or a failing Gemini round trip fails the check.
-        shutil.rmtree(self.launcher())
+        self.assertIn('Antigravity settings point at the proxy', r.stdout)
+        self.assertNotIn('Claude', r.stdout + r.stderr)
+        good = self.admin_file().read_text()
+        # Disabled, missing or broken settings fail the check.
+        for bad, msg in [(json.dumps({'gateway': {**self.EXPECTED_ADMIN['gateway'], 'enabled': False}}), 'disabled or not genai'),
+                         ('{}', "doesn't route Antigravity"), ('{nope', "isn't valid JSON")]:
+            self.admin_file().write_text(bad)
+            r = self.run_shell(self.verify_stubs() + 'do_verify', ok=False)
+            self.assertNotEqual(r.returncode, 0, bad); self.assertIn(msg, r.stderr, bad)
+        self.admin_file().unlink()
         r = self.run_shell(self.verify_stubs() + 'do_verify', ok=False)
-        self.assertNotEqual(r.returncode, 0); self.assertIn('launcher missing', r.stdout)
+        self.assertIn("doesn't route Antigravity", r.stderr)
+        # A failing Gemini round trip fails it too.
+        self.admin_file().write_text(good)
         self.agy_env(answer='nope')
         r = self.run_shell(self.verify_stubs() + 'do_verify', ok=False)
         self.assertIn('Gemini round-trip failed', r.stderr)
+
+    def test_antigravity_admin_file_defaults_to_the_macos_path_the_app_reads(self):
+        self.env.pop('ANTIGRAVITY_ADMIN_FILE', None)
+        r = self.run_shell('printf "%s" "$AGY_ADMIN_FILE"')
+        self.assertEqual(r.stdout, '/Library/Application Support/Antigravity/admin_settings.json')
+        self.assertIn('Replaces Google sign-in'.lower(), SOURCE.lower())
 
     def test_antigravity_flag_is_dispatched_and_documented(self):
         self.assertIn('--with-antigravity|with-antigravity) do_with_antigravity ;;', SOURCE)
@@ -762,8 +854,7 @@ esac
     # ----- interactive menu (plain `bash install.sh`) -------------------------
     def menu_run(self, text, extra='', ok=True, with_app=True):
         """Run do_menu with `text` as the terminal input (CCK_MENU_TTY override)."""
-        app = self.agy_env()
-        if not with_app: shutil.rmtree(app)
+        self.agy_env(app=with_app)
         (self.home / 'menu-input').write_text(text)
         self.env['CCK_MENU_TTY'] = str(self.home / 'menu-input')
         return self.run_shell('export PATH="$HOME/bin:$PATH"\n' + self.combined_stubs() +
@@ -775,7 +866,7 @@ esac
             'claude': (h / '.claude/settings.json').exists(),
             'codex_cli': (h / '.codex/copilot.config.toml').exists(),
             'codex_app': (h / '.codex/config.toml').exists(),
-            'agy': self.launcher().exists(),
+            'agy': self.admin_file().exists(),
             'mode': (h / '.copilot-api/watchdog-mode').read_text().strip() if (h / '.copilot-api/watchdog-mode').exists() else None,
         }
 
@@ -787,7 +878,7 @@ esac
         self.assertIn('All set', r.stdout)
         self.assertIn('open a NEW terminal and run: claude', r.stdout)
         self.assertIn('fully quit and reopen it', r.stdout)
-        self.assertIn('open Antigravity (Copilot) from ~/Applications', r.stdout)
+        self.assertIn('Antigravity app:   quit and reopen it; it now uses Copilot', r.stdout)
         self.assertNotIn('codex --profile copilot', r.stdout.split('All set')[1])
         self.assertTrue((self.home / '.copilot-api/gemini-model').exists())
 
@@ -866,10 +957,11 @@ gemini_smoke_test() { echo gemini >> "$HOME/ran"; }
         self.assertIn('No terminal to ask on (non-interactive), so installing the default: Claude Code.', r.stdout)
         self.assertEqual(self.written(), {'claude': True, 'codex_cli': False, 'codex_app': False, 'agy': False, 'mode': 'claude'})
 
-    def test_menu_missing_antigravity_app_is_reported_in_the_summary(self):
+    def test_menu_missing_antigravity_app_is_warned_about_but_settings_are_still_written(self):
         r = self.menu_run('1 4\n\n', with_app=False)
-        self.assertIn('Antigravity app:   not installed yet', r.stdout)
-        self.assertTrue(self.written()['claude']); self.assertFalse(self.written()['agy'])
+        self.assertIn('Antigravity.app not found', r.stdout)
+        self.assertIn('Antigravity app:   quit and reopen it', r.stdout)   # the settings are written regardless
+        self.assertTrue(self.written()['claude']); self.assertTrue(self.written()['agy'])
 
     def test_explicit_flags_and_commands_never_show_the_menu(self):
         stubs = ''.join(f'{fn}() {{ echo "ran:{fn}"; }}\n' for fn in
@@ -880,7 +972,7 @@ gemini_smoke_test() { echo gemini >> "$HOME/ran"; }
                              (['--with-codex-desktop', '--codex-model', 'gpt-6.1-sol'], 'do_with_codex_desktop'),
                              (['--with-antigravity'], 'do_with_antigravity'), (['--verify'], 'do_verify'),
                              (['--uninstall'], 'do_uninstall'), (['--restore-codex-desktop'], 'do_restore_codex_desktop')]:
-            r = subprocess.run(['bash', '-c', script, 'install.sh', *args], env=self.env, capture_output=True, text=True, timeout=30)
+            r = self.run_script(script, *args)
             self.assertEqual(r.stdout.strip(), f'ran:{expect}', (args, r.stderr))
 
     def test_verify_accepts_claude_plus_codex_cli_without_desktop_config(self):

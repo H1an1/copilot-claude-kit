@@ -61,6 +61,14 @@ WATCHDOG="$KIT_DIR/watchdog.sh"
 WATCHDOG_PLIST="$LA_DIR/com.copilot-api-watchdog.plist"
 WATCHDOG_MODE_FILE="$KIT_DIR/watchdog-mode"
 GEMINI_MODEL_FILE="$KIT_DIR/gemini-model"   # present => the watchdog also probes Gemini (--with-antigravity)
+# Antigravity reads its Enterprise Gateway config from this admin file (docs:
+# connect/deploy-enterprise-gateway; the language_server binary has the same
+# string). macOS: /Library/Application Support/Antigravity/admin_settings.json,
+# Linux: /etc/antigravity/admin_settings.json. Root-owned, so writing needs sudo.
+AGY_ADMIN_FILE="${ANTIGRAVITY_ADMIN_FILE:-/Library/Application Support/Antigravity/admin_settings.json}"
+AGY_GATEWAY_URL="http://127.0.0.1:4142"
+AGY_GATEWAY_KEY="copilot"
+# The earlier "Antigravity (Copilot)" launcher app, removed on install/uninstall when it is ours.
 AGY_APP_NAME="Antigravity (Copilot)"
 AGY_APP="${AGY_APP_DIR:-$HOME/Applications}/$AGY_APP_NAME.app"
 AGY_WRAPPER="$HOME/.local/bin/agy-copilot"   # optional, only when the agy CLI is installed
@@ -2089,15 +2097,6 @@ write_watchdog_mode() {  # $1 = mode this install wants probed
 }
 
 # ----- Antigravity (desktop app on Copilot's Gemini) ------------------------
-plist_value() {  # $1=Info.plist $2=key
-  local v=""
-  if [ -x /usr/libexec/PlistBuddy ]; then
-    v="$(/usr/libexec/PlistBuddy -c "Print :$2" "$1" 2>/dev/null)" || v=""
-  fi
-  [ -n "$v" ] || v="$(tr -d '\n' < "$1" 2>/dev/null | sed -n "s/.*<key>$2<\/key>[[:space:]]*<string>\([^<]*\)<\/string>.*/\1/p")"
-  printf '%s' "$v"
-}
-
 find_antigravity_app() {  # prints the Antigravity.app path, or returns 1
   local c
   for c in "${ANTIGRAVITY_APP:-}" /Applications/Antigravity.app "$HOME/Applications/Antigravity.app"; do
@@ -2130,57 +2129,133 @@ gemini_smoke_test() {  # $1 = model; generateContent through the normalizer must
   printf '%s' "$out" | grep -qi pong
 }
 
-# "Antigravity (Copilot).app": a tiny bundle whose executable sets the
-# Enterprise Gateway env and execs the real Antigravity binary. The normal
-# Antigravity.app is not touched and stays the Google-sign-in version.
-write_antigravity_launcher() {  # $1 = Antigravity.app  $2 = model
-  local src="$1" model="$2" exe icon plist res="$AGY_APP/Contents/Resources" iconkey=""
-  plist="$src/Contents/Info.plist"
-  exe="$(plist_value "$plist" CFBundleExecutable)"
-  [ -n "$exe" ] && [ -f "$src/Contents/MacOS/$exe" ] || return 1
-  rm -rf "$AGY_APP"
-  mkdir -p "$AGY_APP/Contents/MacOS" "$res"
-  icon="$(plist_value "$plist" CFBundleIconFile)"
-  if [ -n "$icon" ]; then
-    case "$icon" in *.icns) ;; *) icon="$icon.icns" ;; esac
-    if [ -f "$src/Contents/Resources/$icon" ] && cp "$src/Contents/Resources/$icon" "$res/AppIcon.icns" 2>/dev/null; then
-      iconkey="  <key>CFBundleIconFile</key><string>AppIcon</string>"
-    fi
+# sudo, or whatever CCK_SUDO names (tests); nothing when already root.
+agy_sudo() {
+  if [ -z "${CCK_SUDO:-}" ] && [ "$(id -u)" = 0 ]; then "$@"; else "${CCK_SUDO:-sudo}" "$@"; fi
+}
+
+# Reads/edits admin_settings.json without touching anything else in it.
+#   check  -> ok | partial | absent | invalid        (ours = gateway.url is our proxy)
+#   add    -> created | merged | updated | unchanged | foreign | invalid   (+ writes $OUT)
+#   remove -> edited | delete | absent | invalid                          (+ writes $OUT)
+# Only our keys are set or removed: gateway.{enabled,url,apiKey,wireProtocol},
+# models.defaultModelId and our entry in models.list.
+admin_settings_edit() {  # $1=mode $2=model $3=out-file
+  local node
+  node="$(find_node)" || { echo invalid; return 0; }
+  "$node" -e '
+const fs = require("fs");
+const [mode, file, model, url, key, out, backup] = process.argv.slice(1);
+let d = {}, existed = false;
+try { d = JSON.parse(fs.readFileSync(file, "utf8")); existed = true; }
+catch (e) { if (e.code !== "ENOENT") { console.log("invalid"); process.exit(0); } }
+if (!d || typeof d !== "object" || Array.isArray(d)) { console.log("invalid"); process.exit(0); }
+const g = d.gateway && typeof d.gateway === "object" ? d.gateway : null;
+const ours = !!g && g.url === url;
+const save = (o) => fs.writeFileSync(out, JSON.stringify(o, null, 2) + "\n");
+if (mode === "check") {
+  console.log(ours && g.enabled === true && g.wireProtocol === "genai" ? "ok" : ours ? "partial" : "absent");
+} else if (mode === "add") {
+  if (g && g.url && !ours) { console.log("foreign"); process.exit(0); }
+  const before = JSON.stringify(d);
+  d.gateway = Object.assign({}, g || {}, { enabled: true, url, apiKey: key, wireProtocol: "genai" });
+  d.models = Object.assign({}, d.models && typeof d.models === "object" ? d.models : {});
+  if (!ours || !d.models.defaultModelId) d.models.defaultModelId = model;
+  const list = Array.isArray(d.models.list) ? d.models.list : [];
+  if (!list.some((m) => m && m.modelId === model)) list.push({ modelId: model });
+  d.models.list = list;
+  if (JSON.stringify(d) === before) { console.log("unchanged"); process.exit(0); }
+  save(d);
+  console.log(!existed ? "created" : ours ? "updated" : "merged");
+} else if (mode === "remove") {
+  if (!ours) { console.log("absent"); process.exit(0); }
+  for (const k of ["enabled", "url", "apiKey", "wireProtocol"]) delete g[k];
+  if (Object.keys(g).length === 0) delete d.gateway;
+  if (d.models && typeof d.models === "object" && model) {
+    if (Array.isArray(d.models.list)) {
+      d.models.list = d.models.list.filter((m) => !(m && m.modelId === model));
+      if (d.models.list.length === 0) delete d.models.list;
+    }
+    if (d.models.defaultModelId === model) {
+      delete d.models.defaultModelId;
+      // Put back the default the file had before we merged into it.
+      try {
+        const b = JSON.parse(fs.readFileSync(backup, "utf8"));
+        if (b.models && b.models.defaultModelId && b.models.defaultModelId !== model) d.models.defaultModelId = b.models.defaultModelId;
+      } catch (e) {}
+    }
+    if (Object.keys(d.models).length === 0) delete d.models;
+  }
+  if (Object.keys(d).length === 0) { console.log("delete"); process.exit(0); }
+  save(d);
+  console.log("edited");
+}
+' -- "$1" "$AGY_ADMIN_FILE" "$2" "$AGY_GATEWAY_URL" "$AGY_GATEWAY_KEY" "$3" "$AGY_ADMIN_FILE.cck-backup"
+}
+
+# Point the regular Antigravity at the local proxy (needs sudo once).
+write_agy_admin_settings() {  # $1 = model; 0 = written/already current, 1 = not done
+  local model="$1" tmp status dir
+  tmp="$(mktemp "${TMPDIR:-/tmp}/cck-admin.XXXXXX")" || return 1
+  status="$(admin_settings_edit add "$model" "$tmp")"
+  case "$status" in
+    unchanged) ok "Antigravity settings already point at the proxy ($AGY_ADMIN_FILE)"; rm -f "$tmp"; return 0 ;;
+    foreign)
+      warn "$AGY_ADMIN_FILE already routes Antigravity to another gateway; leaving it alone."
+      rm -f "$tmp"; return 1 ;;
+    invalid|"")
+      warn "$AGY_ADMIN_FILE exists but isn't valid JSON (or Node.js is missing); leaving it alone."
+      rm -f "$tmp"; return 1 ;;
+    created|merged|updated) ;;
+    *) warn "unexpected result editing $AGY_ADMIN_FILE: $status"; rm -f "$tmp"; return 1 ;;
+  esac
+  say "This needs your Mac password once to write Antigravity's settings file."
+  dir="$(dirname "$AGY_ADMIN_FILE")"
+  if agy_sudo mkdir -p "$dir" \
+     && { [ "$status" != merged ] || agy_sudo cp -p "$AGY_ADMIN_FILE" "$AGY_ADMIN_FILE.cck-backup"; } \
+     && agy_sudo install -m 644 "$tmp" "$AGY_ADMIN_FILE"; then
+    rm -f "$tmp"
+    ok "wrote $AGY_ADMIN_FILE ($status): Antigravity will use Copilot's $model"
+    [ "$status" != merged ] || ok "kept your previous file as $AGY_ADMIN_FILE.cck-backup"
+    return 0
   fi
-  cat > "$AGY_APP/Contents/Info.plist" <<PLIST_EOF
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>CFBundleName</key><string>$AGY_APP_NAME</string>
-  <key>CFBundleDisplayName</key><string>$AGY_APP_NAME</string>
-  <key>CFBundleIdentifier</key><string>com.copilot-claude-kit.antigravity</string>
-  <key>CFBundleExecutable</key><string>antigravity-copilot</string>
-  <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleVersion</key><string>1</string>
-$iconkey
-</dict>
-</plist>
-PLIST_EOF
-  cat > "$AGY_APP/Contents/MacOS/antigravity-copilot" <<LAUNCH_EOF
-#!/bin/sh
-# Written by copilot-claude-kit (bash install.sh --with-antigravity).
-# Runs the real Antigravity against the local Copilot proxy (Gemini API).
-REAL="$src/Contents/MacOS/$exe"
-if [ ! -x "\$REAL" ]; then
-  osascript -e 'display dialog "Antigravity.app was moved or removed. Re-run: bash install.sh --with-antigravity" buttons {"OK"}' >/dev/null 2>&1
-  exit 1
-fi
-export AGY_LLM_GATEWAY_URL="http://127.0.0.1:${NORM_PORT}"
-export AGY_LLM_GATEWAY_API_KEY="copilot"
-export AGY_LLM_GATEWAY_WIRE_PROTOCOL="genai"
-export AGY_LLM_GATEWAY_MODELS="$model"
-# Own profile dir: no clash with a running normal Antigravity (Electron would
-# hand the launch to it, without these variables) or with its Google sign-in.
-exec "\$REAL" --user-data-dir="\$HOME/Library/Application Support/$AGY_APP_NAME" "\$@"
-LAUNCH_EOF
-  chmod +x "$AGY_APP/Contents/MacOS/antigravity-copilot"
-  touch "$AGY_APP" 2>/dev/null || true
+  rm -f "$tmp"
+  warn "Couldn't write $AGY_ADMIN_FILE (sudo failed or was declined). The proxy is installed and working."
+  warn "To finish, re-run: bash install.sh --with-antigravity"
+  return 1
+}
+
+# Remove only our keys; delete the file if nothing else is left in it.
+remove_agy_admin_settings() {
+  local model tmp status
+  model="$(cat "$GEMINI_MODEL_FILE" 2>/dev/null)" || model=""
+  tmp="$(mktemp "${TMPDIR:-/tmp}/cck-admin.XXXXXX")" || return 1
+  status="$(admin_settings_edit remove "$model" "$tmp")"
+  case "$status" in
+    delete)
+      say "This needs your Mac password once to remove Antigravity's Copilot settings."
+      if agy_sudo rm -f "$AGY_ADMIN_FILE"; then
+        agy_sudo rm -f "$AGY_ADMIN_FILE.cck-backup"
+        agy_sudo rmdir "$(dirname "$AGY_ADMIN_FILE")" 2>/dev/null || true
+        ok "removed $AGY_ADMIN_FILE — Google sign-in is back in Antigravity (quit and reopen it)"
+      else warn "couldn't remove $AGY_ADMIN_FILE; run: sudo rm \"$AGY_ADMIN_FILE\""; fi ;;
+    edited)
+      say "This needs your Mac password once to remove Antigravity's Copilot settings."
+      if agy_sudo install -m 644 "$tmp" "$AGY_ADMIN_FILE"; then
+        agy_sudo rm -f "$AGY_ADMIN_FILE.cck-backup"
+        ok "removed our keys from $AGY_ADMIN_FILE — Google sign-in is back in Antigravity (quit and reopen it)"
+      else warn "couldn't edit $AGY_ADMIN_FILE; remove its \"gateway\" block by hand with sudo"; fi ;;
+    invalid) warn "$AGY_ADMIN_FILE isn't valid JSON; left alone" ;;
+  esac
+  rm -f "$tmp"
+}
+
+# The earlier "Antigravity (Copilot).app" launcher, if it is ours.
+remove_old_agy_launcher() {
+  local exe="$AGY_APP/Contents/MacOS/antigravity-copilot"
+  if [ -f "$exe" ] && grep -qF "copilot-claude-kit" "$exe" 2>/dev/null; then
+    rm -rf "$AGY_APP" && ok "removed the old \"$AGY_APP_NAME\" launcher app"
+  fi
 }
 
 write_agy_wrapper() {  # optional CLI wrapper, only when agy is on PATH
@@ -2200,11 +2275,12 @@ do_with_antigravity() {
   setup_antigravity
 }
 
-# Antigravity harness (the proxy is already up). Sets AGY_LAUNCHER_MADE.
+# Antigravity harness (the proxy is already up). Sets AGY_ADMIN_WRITTEN and
+# AGY_APP_FOUND. Returns non-zero if the settings could not be written.
 setup_antigravity() {
   step "Setting up Antigravity (Gemini via Copilot)"
-  local model app rc=0
-  AGY_LAUNCHER_MADE=0
+  local model rc=0
+  AGY_ADMIN_WRITTEN=0; AGY_APP_FOUND=0
   model="$(detect_gemini_model)" || model=""
   if [ -z "$model" ]; then
     err "This Copilot account serves no Gemini model (GET :$NORM_PORT/v1beta/models lists none)."
@@ -2215,16 +2291,12 @@ setup_antigravity() {
   printf '%s\n' "$model" > "$GEMINI_MODEL_FILE"
   if gemini_smoke_test "$model"; then ok "Gemini round-trip through :$NORM_PORT/v1beta succeeded"
   else warn "Gemini self-test didn't answer; check /tmp/com.copilot-api-normalize.err"; rc=1; fi
-  if app="$(find_antigravity_app)" && write_antigravity_launcher "$app" "$model"; then
-    ok "created \"$AGY_APP\""
-    AGY_LAUNCHER_MADE=1
-    if [ -z "${MULTI:-}" ]; then
-      printf '\n%s%s Open "%s" from ~/Applications.%s\n' "$G" "$B" "$AGY_APP_NAME" "$X"
-      say "(The normal Antigravity icon stays the Google sign-in version.)"
-    fi
-  else
-    warn "Antigravity.app not found in /Applications or ~/Applications, so no launcher was created."
-    warn "Install it from https://antigravity.google/download , then re-run: bash install.sh --with-antigravity"
+  if find_antigravity_app >/dev/null; then AGY_APP_FOUND=1
+  else warn "Antigravity.app not found in /Applications or ~/Applications; the settings apply once you install it (https://antigravity.google/download)."; fi
+  remove_old_agy_launcher
+  if write_agy_admin_settings "$model"; then AGY_ADMIN_WRITTEN=1; else rc=1; fi
+  if [ "$AGY_ADMIN_WRITTEN" = 1 ] && [ -z "${MULTI:-}" ]; then
+    printf '\n%s%s Quit and reopen Antigravity.%s It now uses Copilot (Gemini); Google sign-in is replaced until: bash install.sh --uninstall\n' "$G" "$B" "$X"
   fi
   if command -v agy >/dev/null 2>&1; then
     write_agy_wrapper
@@ -2490,7 +2562,7 @@ do_verify() {
     fail=1
   fi
 
-  if [ "$install_mode" = "gemini" ] || [ -f "$GEMINI_MODEL_FILE" ] || [ -d "$AGY_APP" ]; then
+  if [ "$install_mode" = "gemini" ] || [ -f "$GEMINI_MODEL_FILE" ]; then
     step "Antigravity check"
     local gmodel
     gmodel="$(cat "$GEMINI_MODEL_FILE" 2>/dev/null)" || gmodel=""
@@ -2498,8 +2570,13 @@ do_verify() {
     if [ -z "$gmodel" ]; then err "no Gemini model served by this Copilot account"; fail=1
     elif gemini_smoke_test "$gmodel"; then ok "Gemini $gmodel round-trip through :$NORM_PORT/v1beta succeeded"
     else err "Gemini round-trip failed — check /tmp/com.copilot-api-normalize.err"; fail=1; fi
-    if [ -x "$AGY_APP/Contents/MacOS/antigravity-copilot" ]; then ok "launcher present: $AGY_APP"
-    else warn "launcher missing: re-run bash install.sh --with-antigravity (needs Antigravity.app installed)"; fail=1; fi
+    case "$(admin_settings_edit check "$gmodel" /dev/null)" in
+      ok) ok "Antigravity settings point at the proxy ($AGY_ADMIN_FILE)" ;;
+      partial) err "$AGY_ADMIN_FILE has our gateway url but it is disabled or not genai; re-run bash install.sh --with-antigravity"; fail=1 ;;
+      invalid) err "$AGY_ADMIN_FILE isn't valid JSON"; fail=1 ;;
+      *) err "$AGY_ADMIN_FILE doesn't route Antigravity to the proxy; re-run bash install.sh --with-antigravity"; fail=1 ;;
+    esac
+    find_antigravity_app >/dev/null || warn "Antigravity.app not found in /Applications or ~/Applications"
   fi
 
   if [ -f "$CODEX_PROFILE" ]; then
@@ -2532,10 +2609,9 @@ do_uninstall() {
   launchctl unload "$NORM_PLIST" >/dev/null 2>&1 || true
   launchctl unload "$WATCHDOG_PLIST" >/dev/null 2>&1 || true
   rm -f "$API_PLIST" "$NORM_PLIST" "$WATCHDOG_PLIST" && ok "removed launchd services"
+  remove_agy_admin_settings   # before the marker below goes: it names our model
   rm -f "$NORMALIZER" "$WATCHDOG" "$WATCHDOG_MODE_FILE" "$CODEX_WATCHDOG_MODEL_FILE" "$GEMINI_MODEL_FILE" && ok "removed normalizer + watchdog scripts"
-  if [ -f "$AGY_APP/Contents/MacOS/antigravity-copilot" ] && grep -qF "copilot-claude-kit" "$AGY_APP/Contents/MacOS/antigravity-copilot" 2>/dev/null; then
-    rm -rf "$AGY_APP" && ok "removed \"$AGY_APP_NAME\" launcher"
-  fi
+  remove_old_agy_launcher
   if [ -f "$AGY_WRAPPER" ] && grep -qF "copilot-claude-kit" "$AGY_WRAPPER" 2>/dev/null; then
     rm -f "$AGY_WRAPPER" && ok "removed $AGY_WRAPPER"
   fi
@@ -2592,7 +2668,7 @@ print_menu() {
   printf '  1) Claude Code            (the claude CLI and Claude Desktop'"'"'s Claude Code)\n'
   printf '  2) Codex CLI              (codex --profile copilot)\n'
   printf '  3) Codex app (Desktop)    (changes your global Codex model/provider; undo: --restore-codex-desktop)\n'
-  printf '  4) Antigravity app        (Gemini 4 Neon; adds "Antigravity (Copilot)" to ~/Applications)\n\n'
+  printf '  4) Antigravity app        (Gemini 4 Neon via Copilot; replaces Google sign-in in Antigravity until uninstall)\n\n'
   printf 'Pick one or more by number, e.g. %s1 3 4%s, then press Enter (q to quit).\n' "$B" "$X"
 }
 
@@ -2698,8 +2774,8 @@ do_setup() {
     [ "$desktop_rc" -eq 0 ] || { warn "  (approval self-test not verified; see above)"; rc=1; }
   fi
   if [ -n "$agy_rc" ]; then
-    if [ "${AGY_LAUNCHER_MADE:-0}" = 1 ]; then ok "Antigravity app:   open ${B}$AGY_APP_NAME${X} from ~/Applications"
-    else warn "Antigravity app:   not installed yet; install it, then re-run: bash install.sh --with-antigravity"; fi
+    if [ "${AGY_ADMIN_WRITTEN:-0}" = 1 ]; then ok "Antigravity app:   quit and reopen it; it now uses Copilot (Google sign-in is replaced until --uninstall)"
+    else warn "Antigravity app:   settings not written; re-run: bash install.sh --with-antigravity"; fi
     [ "$agy_rc" -eq 0 ] || { warn "  (its self-test did not pass; see above)"; rc=1; }
   fi
   say "Health-check anytime: bash install.sh --verify    Remove everything: bash install.sh --uninstall"
