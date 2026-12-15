@@ -92,7 +92,7 @@ CODEX_DESKTOP_MODEL="gpt-6-astra"
 # Each is probed with a real completion before it is listed in a picker.
 # Live-verified over /responses on 2026-10-08 except gpt-5.6-luna and
 # gpt-5.6-sol-fast (listed by Copilot, not yet exercised); the probe gates them.
-CODEX_MODEL_CHOICES=(gpt-6.2-astra gpt-6.2-sol gpt-6.1-sol gpt-6.1-terra gpt-6-astra gpt-6-sol gpt-6-luna gpt-5.6-sol gpt-5.6-sol-fast gpt-5.6-luna gpt-5.3-codex)
+CODEX_MODEL_CHOICES=(gpt-6.3-astra gpt-6.2-astra gpt-6.2-sol gpt-6.1-sol gpt-6.1-terra gpt-6-astra gpt-6-sol gpt-6-luna gpt-5.6-sol gpt-5.6-sol-fast gpt-5.6-luna gpt-5.3-codex)
 # Models Copilot has announced for retirement (or already retired). Still
 # accepted by an explicit --codex-model (with a warning) if the account still
 # serves them, but never probed for or offered in the picker.
@@ -301,7 +301,9 @@ function newestServed(family) {
 // Used only while no catalog has loaded yet (cold start / :4141 unreachable):
 // real Copilot dot-form ids (docs.github.com supported-models, 2026-10-12).
 // Haiku 5.5 is GA in Copilot as of 2026-10-07 (gradual rollout); cold-start
-// matches ANTHROPIC_DEFAULT_HAIKU_MODEL. Watchdog still probes haiku-4.5.
+// matches ANTHROPIC_DEFAULT_HAIKU_MODEL. The watchdog
+// probes haiku-5.5 first and falls back to haiku-4.5 (retired 2026-12-14, kept
+// on annual plans).
 const COLD_START = {
   opus: "claude-opus-5.5", sonnet: "claude-sonnet-5.5",
   haiku: "claude-haiku-5.5", fable: "claude-fable-5.2",
@@ -1142,19 +1144,23 @@ alive() { curl -fsS -m 5 "http://localhost:$1/v1/models" >/dev/null 2>&1; }
 
 # End-to-end Claude health: use a dash-form id so rewriting is exercised too.
 works_claude() {
-  local out
-  out="$(curl -sS -m 25 "http://localhost:$NORM_PORT/v1/messages" \
-    -H 'content-type: application/json' -H 'x-api-key: dummy' \
-    -H 'anthropic-version: 2023-06-01' \
-    -d '{"model":"claude-haiku-4-5","max_tokens":1,"messages":[{"role":"user","content":"ping"}]}' \
-    2>/dev/null)" || return 1
-  case "$out" in
-    *'"type":"message"'*) return 0 ;;
-    # The chain works; the account just has no Claude models (org policy).
-    # Restarting or re-authorizing cannot fix that, so don't.
-    *copilot_no_claude_models*) log "Copilot account has no Claude models enabled (org policy); proxy is healthy"; return 0 ;;
-    *) return 1 ;;
-  esac
+  local out m
+  # Haiku 4.5 retired in Copilot on 2026-12-14 (annual plans keep it), so probe
+  # 5.5 first and fall back; either one answering means the chain is healthy.
+  for m in claude-haiku-5-5 claude-haiku-4-5; do
+    out="$(curl -sS -m 25 "http://localhost:$NORM_PORT/v1/messages" \
+      -H 'content-type: application/json' -H 'x-api-key: dummy' \
+      -H 'anthropic-version: 2023-06-01' \
+      -d "{\"model\":\"$m\",\"max_tokens\":1,\"messages\":[{\"role\":\"user\",\"content\":\"ping\"}]}" \
+      2>/dev/null)" || continue
+    case "$out" in
+      *'"type":"message"'*) return 0 ;;
+      # The chain works; the account just has no Claude models (org policy).
+      # Restarting or re-authorizing cannot fix that, so don't.
+      *copilot_no_claude_models*) log "Copilot account has no Claude models enabled (org policy); proxy is healthy"; return 0 ;;
+    esac
+  done
+  return 1
 }
 
 # End-to-end Codex health: Responses is forwarded straight to Copilot by the
@@ -1796,7 +1802,7 @@ if (!ids.length) throw new Error("No verified Codex models");
 const catalog = JSON.parse(fs.readFileSync(path, "utf8"));
 const template = catalog.models[0];
 const names = {
-  "gpt-6.2-astra": "GPT-6.2 Astra", "gpt-6.2-sol": "GPT-6.2 Sol", "gpt-6.1-sol": "GPT-6.1 Sol", "gpt-6.1-terra": "GPT-6.1 Terra", "gpt-6-astra": "GPT-6 Astra", "gpt-6-sol": "GPT-6 Sol",
+  "gpt-6.3-astra": "GPT-6.3 Astra", "gpt-6.2-astra": "GPT-6.2 Astra", "gpt-6.2-sol": "GPT-6.2 Sol", "gpt-6.1-sol": "GPT-6.1 Sol", "gpt-6.1-terra": "GPT-6.1 Terra", "gpt-6-astra": "GPT-6 Astra", "gpt-6-sol": "GPT-6 Sol",
   "gpt-6-luna": "GPT-6 Luna", "gpt-5.6-sol": "GPT-5.6 Sol", "gpt-5.6-sol-fast": "GPT-5.6 Sol Fast",
   "gpt-5.6-terra": "GPT-5.6 Terra", "gpt-5.6-luna": "GPT-5.6 Luna",
   "gpt-5.5": "GPT-5.5", "gpt-5.4": "GPT-5.4", "gpt-5.3-codex": "GPT-5.3-Codex",
