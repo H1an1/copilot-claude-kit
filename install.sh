@@ -325,7 +325,9 @@ const KNOWN_MAX_OUTPUT = {
   "claude-opus-5": 64000,
   "claude-sonnet-5": 64000,
   "claude-opus-5.5": 64000,
+  "claude-opus-5.6": 64000,
   "claude-sonnet-5.5": 64000,
+  "claude-sonnet-5.6": 64000,
   "claude-haiku-5.5": 64000,
   "claude-fable-5": 64000,
   "claude-fable-5.1": 64000,
@@ -387,7 +389,7 @@ function isClaudeRequest(model) {
 // Map a client model id to one Copilot serves.
 //   * An id the catalog lists (either spelling) is used exactly.
 //   * Claude Code aliases resolve to Anthropic's newest ids (sonnet ->
-//     claude-sonnet-5-5, haiku -> claude-haiku-5-5), and saved settings can hold
+//     claude-sonnet-5-6, haiku -> claude-haiku-5-5), and saved settings can hold
 //     retired ids. If the catalog is loaded and the requested version is not in
 //     it, use the newest SERVED model of the same family (fable falls back to
 //     opus) instead of forwarding an id that can only 400.
@@ -431,8 +433,12 @@ function normalize(model, exact = false) {
 // GOOGLE_GEMINI_BASE_URL. Copilot serves Gemini over chat completions only.
 // Ids agy asks for that Copilot doesn't serve (its built-in planner id
 // gemini-3.1-pro-preview, -high/-low picker variants, older names) map to the
-// account's Gemini model: GEMINI_DEFAULT when served, else the newest gemini-*.
+// account's Gemini model: GEMINI_DEFAULT when served, else GEMINI_FALLBACK
+// (Gemini Helium, GA 2026-12-18, on Pro as well as Pro+), else the newest gemini-*.
+// Neon stays first: it is the higher-tier coding model, and accounts that still
+// have it keep the model they were set up with.
 const GEMINI_DEFAULT = "gemini-4-neon";
+const GEMINI_FALLBACK = "gemini-helium";
 const GEMINI_POST_RE = /^\/(?:v1beta|v1)\/models\/([^/:?]+):(generateContent|streamGenerateContent|countTokens)(?:\?|$)/;
 const GEMINI_MODELS_RE = /^\/v1beta\/models(?:\/([^/:?]+))?\/?(?:\?|$)/;
 function geminiModel(id, exact) {
@@ -442,6 +448,7 @@ function geminiModel(id, exact) {
   if (served(base)) return base;
   if (supported.size === 0) return /^gemini-/.test(base) ? base : GEMINI_DEFAULT;
   if (served(GEMINI_DEFAULT)) return GEMINI_DEFAULT;
+  if (served(GEMINI_FALLBACK)) return GEMINI_FALLBACK;
   const g = [...supported].filter((x) => /^gemini-/.test(x) && !VARIANT_RE.test(x) && !isRejected(x)).sort();
   return g.length ? g[g.length - 1] : id;
 }
@@ -1206,17 +1213,26 @@ works_codex() {
 # normalizer's Gemini API surface. An account that serves no Gemini model at
 # all is healthy as far as restarts go, like the no-Claude case.
 works_gemini() {
-  local model="gemini-4-neon" listed out
+  local model="gemini-4-neon" listed ids out pref
   [ ! -f "$GEMINI_FILE" ] || model="$(cat "$GEMINI_FILE" 2>/dev/null || echo gemini-4-neon)"
   listed="$(curl -fsS -m 10 "http://localhost:$NORM_PORT/v1beta/models" 2>/dev/null)" || return 1
   case "$listed" in
     *'"models/gemini-'*) ;;
     *) log "Copilot account serves no Gemini models; proxy is healthy"; return 0 ;;
   esac
-  # A retired pinned model falls back to whichever Gemini model is served.
+  # A retired pinned model falls back to the preferred served Gemini model
+  # (gemini-4-neon, else gemini-helium, else the first one listed).
   case "$listed" in
     *"\"models/$model\""*) ;;
-    *) model="$(printf '%s' "$listed" | grep -o '"models/gemini-[^"]*"' | head -1 | tr -d '"' | sed 's#^models/##')" ;;
+    *) ids="$(printf '%s' "$listed" | grep -o '"models/gemini-[^"]*"' | tr -d '"' | sed 's#^models/##')"
+       model="$(printf '%s' "$ids" | head -1)"
+       for pref in gemini-helium gemini-4-neon; do
+         case "
+$ids
+" in *"
+$pref
+"*) model="$pref" ;; esac
+       done ;;
   esac
   out="$(curl -fsS -m 40 "http://localhost:$NORM_PORT/v1beta/models/$model:generateContent" \
     -H 'content-type: application/json' \
@@ -1616,8 +1632,8 @@ Object.assign(d.env, {
   // The sonnet/haiku aliases are pinned to the newest Claude ids Copilot
   // serves; the normalizer falls back to the newest served id of the same
   // family if a seat doesn't have them yet (instead of a 400).
-  ANTHROPIC_DEFAULT_OPUS_MODEL: "claude-opus-5-5",
-  ANTHROPIC_DEFAULT_SONNET_MODEL: "claude-sonnet-5-5",
+  ANTHROPIC_DEFAULT_OPUS_MODEL: "claude-opus-5-6",
+  ANTHROPIC_DEFAULT_SONNET_MODEL: "claude-sonnet-5-6",
   ANTHROPIC_DEFAULT_HAIKU_MODEL: "claude-haiku-5-5",
   ANTHROPIC_DEFAULT_MODEL: "opus",
   // Deprecated name for the haiku slot; kept for older Claude Code builds.
@@ -1647,19 +1663,31 @@ claude_models_available() {  # 0 = Claude ids listed, 1 = list has none, 2 = unk
     });'
 }
 
-smoke_test() {  # test Opus 5.5 explicitly (x-cck-exact-model: no fallback to older Opus)
+smoke_opus() {  # $1 = dash-form Opus id; exact (x-cck-exact-model: no fallback to another Opus)
   local out node
   node="${NODE_BIN:-$(find_node)}" || return 1
   out="$(curl -fsS -m 30 "http://localhost:${NORM_PORT}/v1/messages" \
     -H 'content-type: application/json' -H 'x-api-key: dummy' -H 'anthropic-version: 2023-06-01' \
     -H 'x-cck-exact-model: 1' \
-    -d '{"model":"claude-opus-5-5","stream":false,"max_tokens":1024,"messages":[{"role":"user","content":"ping"}]}' 2>/dev/null)" || return 1
+    -d "{\"model\":\"$1\",\"stream\":false,\"max_tokens\":1024,\"messages\":[{\"role\":\"user\",\"content\":\"ping\"}]}" 2>/dev/null)" || return 1
   printf '%s' "$out" | "$node" -e '
     let s=""; process.stdin.on("data", c => s+=c); process.stdin.on("end", () => {
       try { const j=JSON.parse(s); process.exit(j.type === "message" && !j.error &&
         Array.isArray(j.content) && j.content.some(c => c.type === "text" && c.text?.trim()) ? 0 : 1); }
       catch { process.exit(1); }
     });'
+}
+# Opus 5.6 first (Claude Code default since this version), then Opus 5.5 for
+# accounts that don't serve 5.6 yet: Business/Enterprise seats where the admin
+# hasn't enabled the Opus 5.6 policy (off by default without ZDR), or while the
+# gradual rollout hasn't reached them. Each probe is exact, so a pass names the
+# Opus that really answered. Sets SMOKE_OPUS to that model's display name.
+SMOKE_OPUS=""
+smoke_test() {
+  SMOKE_OPUS=""
+  if smoke_opus claude-opus-5-6; then SMOKE_OPUS="Opus 5.6"; return 0; fi
+  if smoke_opus claude-opus-5-5; then SMOKE_OPUS="Opus 5.5"; return 0; fi
+  return 1
 }
 
 CODEX_PROFILE="$CODEX_DIR/copilot.config.toml"
@@ -2111,8 +2139,8 @@ find_antigravity_app() {  # prints the Antigravity.app path, or returns 1
   return 1
 }
 
-# The model Antigravity will use: gemini-4-neon when Copilot serves it, else the
-# first Gemini model it lists. Empty when the account serves none.
+# The model Antigravity will use: gemini-4-neon when Copilot serves it, else
+# gemini-helium, else the first Gemini model it lists. Empty when none.
 detect_gemini_model() {
   local listed ids
   listed="$(curl -fsS -m 10 "http://127.0.0.1:${NORM_PORT}/v1beta/models" 2>/dev/null)" || return 1
@@ -2123,6 +2151,9 @@ $ids
     *"
 gemini-4-neon
 "*) printf 'gemini-4-neon' ;;
+    *"
+gemini-helium
+"*) printf 'gemini-helium' ;;
     *) printf '%s' "$ids" | head -1 ;;
   esac
 }
@@ -2479,7 +2510,7 @@ install_proxy() {
 # Claude Code harness: ~/.claude/settings.json + its self-test (the proxy is up).
 setup_claude() {
   local smoke_rc=0
-  say "Opus 5.5 requires Claude Code 2.1.280 or newer: run claude update."
+  say "Opus 5.6 and Sonnet 5.6 require Claude Code 2.1.354 or newer: run claude update."
   step "Pointing Claude Code at the proxy (~/.claude/settings.json)"
   merge_settings || die "could not write Claude settings"
 
@@ -2491,16 +2522,17 @@ setup_claude() {
     err "$NO_CLAUDE_HINT"
     warn "Claude settings are in place and will work once Claude models are enabled; Codex/GPT models are unaffected (bash install.sh --with-codex)."
   elif smoke_test; then
-    ok "Opus 5.5 round-trip through :$NORM_PORT succeeded"
+    ok "$SMOKE_OPUS round-trip through :$NORM_PORT succeeded"
+    [ "$SMOKE_OPUS" = "Opus 5.6" ] || say "Opus 5.6 didn't answer, so Opus 5.5 was checked instead. /model opus asks for Opus 5.6; the normalizer uses Opus 5.5 until Copilot serves 5.6 to this account."
   else
     smoke_rc=1
-    warn "Opus 5.5 self-test failed: check account rollout/model policy and /tmp/com.copilot-api.err. Opus 5.5 access is NOT verified."
+    warn "Opus self-test failed: neither Opus 5.6 nor Opus 5.5 answered. Check account rollout/model policy and /tmp/com.copilot-api.err. Opus access is NOT verified."
   fi
 
   if [ -z "${MULTI:-}" ]; then
     printf '\n%s%s Claude proxy configured.%s Open a NEW terminal and run: %sclaude%s\n' "$G" "$B" "$X" "$B" "$X"
     say "Claude Desktop's built-in Claude Code will use this automatically too."
-    say "If a saved model still selects an older version, run /model opus (or /model claude-opus-5-5)."
+    say "If a saved model still selects an older version, run /model opus (or /model claude-opus-5-6)."
   fi
   return "$smoke_rc"
 }
@@ -2560,7 +2592,7 @@ do_verify() {
     local claude_rc=0
     claude_models_available || claude_rc=$?
     if [ "$claude_rc" -eq 1 ]; then err "$NO_CLAUDE_HINT"; fail=1
-    elif smoke_test; then ok "Opus 5.5 round-trip through :$NORM_PORT succeeded"; else err "smoke test failed — check /tmp/com.copilot-api.err"; fail=1; fi
+    elif smoke_test; then ok "$SMOKE_OPUS round-trip through :$NORM_PORT succeeded"; else err "smoke test failed — check /tmp/com.copilot-api.err"; fail=1; fi
   fi
 
   if [ "$install_mode" = "combined" ] && [ ! -f "$CODEX_PROFILE" ] && ! grep -qF "$CODEX_ROOT_BEGIN" "$CODEX_CONFIG" 2>/dev/null; then
@@ -2674,7 +2706,7 @@ print_menu() {
   printf '  1) Claude Code            (the claude CLI and Claude Desktop'"'"'s Claude Code)\n'
   printf '  2) Codex CLI              (codex --profile copilot)\n'
   printf '  3) Codex app (Desktop)    (changes your global Codex model/provider; undo: --restore-codex-desktop)\n'
-  printf '  4) Antigravity app        (Gemini 4 Neon via Copilot; replaces Google sign-in in Antigravity until uninstall)\n\n'
+  printf '  4) Antigravity app        (Gemini 4 Neon, or Gemini Helium, via Copilot; replaces Google sign-in in Antigravity until uninstall)\n\n'
   printf 'Pick one or more by number, e.g. %s1 3 4%s, then press Enter (q to quit).\n' "$B" "$X"
 }
 

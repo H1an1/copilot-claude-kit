@@ -172,8 +172,8 @@ enabled = false
         self.run_shell('NODE_BIN="$(command -v node)"; merge_settings; merge_settings')
         settings=json.loads(path.read_text())
         self.assertEqual(settings['model'],'sonnet')
-        self.assertEqual(settings['env']['ANTHROPIC_DEFAULT_OPUS_MODEL'],'claude-opus-5-5')
-        self.assertEqual(settings['env']['ANTHROPIC_DEFAULT_SONNET_MODEL'],'claude-sonnet-5-5')
+        self.assertEqual(settings['env']['ANTHROPIC_DEFAULT_OPUS_MODEL'],'claude-opus-5-6')
+        self.assertEqual(settings['env']['ANTHROPIC_DEFAULT_SONNET_MODEL'],'claude-sonnet-5-6')
         self.assertEqual(settings['env']['ANTHROPIC_DEFAULT_HAIKU_MODEL'],'claude-haiku-5-5')
         self.assertEqual(settings['env']['ANTHROPIC_SMALL_FAST_MODEL'],'claude-haiku-5-5')
         self.assertEqual(settings['env']['ANTHROPIC_DEFAULT_MODEL'],'opus')
@@ -195,10 +195,39 @@ enabled = false
         for payload,expected in [({'type':'message','content':[{'type':'text','text':'pong'}]},0),
                                  ({'type':'message','content':[]},1),({'type':'error','error':{'message':'unsupported'}},1)]:
             (self.home/'response').write_text(json.dumps(payload))
-            r=self.run_shell('curl() { printf "%s\\n" "$@" > "$HOME/curl-args"; cat "$HOME/response"; }; smoke_test',ok=False)
+            r=self.run_shell('curl() { printf "%s\\n" "$@" >> "$HOME/curl-args"; cat "$HOME/response"; }; smoke_test',ok=False)
             self.assertEqual(r.returncode,expected,r.stdout+r.stderr)
-            self.assertIn('claude-opus-5-5',(self.home/'curl-args').read_text())
-            self.assertIn('x-cck-exact-model: 1',(self.home/'curl-args').read_text())
+            args=(self.home/'curl-args').read_text()
+            self.assertIn('claude-opus-5-6',args)
+            self.assertIn('x-cck-exact-model: 1',args)
+            (self.home/'curl-args').unlink()
+
+    SMOKE_CURL = """curl() {
+  printf '%s\\n' "$@" >> "$HOME/curl-args"
+  case "$*" in *"$1"*) cat "$HOME/ok" ;; *) cat "$HOME/nope" ;; esac
+}"""
+
+    def run_smoke(self, answers):
+        (self.home/'ok').write_text(json.dumps({'type':'message','content':[{'type':'text','text':'pong'}]}))
+        (self.home/'nope').write_text(json.dumps({'type':'error','error':{'message':'model_not_supported'}}))
+        (self.home/'curl-args').unlink(missing_ok=True)
+        return self.run_shell(self.SMOKE_CURL.replace('$1', answers) + '\nsmoke_test; rc=$?; echo "SMOKE_OPUS=$SMOKE_OPUS rc=$rc"', ok=False).stdout
+
+    def test_claude_smoke_falls_back_to_opus_5_5_when_5_6_is_not_served(self):
+        # Opus 5.6 answers: one exact probe, reported as Opus 5.6.
+        out = self.run_smoke('claude-opus-5-6')
+        self.assertIn('SMOKE_OPUS=Opus 5.6 rc=0', out)
+        args = (self.home/'curl-args').read_text()
+        self.assertIn('claude-opus-5-6', args); self.assertNotIn('claude-opus-5-5', args)
+        # Account without Opus 5.6 (policy off / rollout pending): exact 5.6 fails, exact 5.5 passes.
+        out = self.run_smoke('claude-opus-5-5')
+        self.assertIn('SMOKE_OPUS=Opus 5.5 rc=0', out)
+        args = (self.home/'curl-args').read_text()
+        self.assertLess(args.index('claude-opus-5-6'), args.index('"model":"claude-opus-5-5"'))
+        self.assertEqual(args.count('x-cck-exact-model: 1'), 2)
+        # Neither answers: failure, and no stale name left over.
+        out = self.run_smoke('claude-opus-4-8')
+        self.assertIn('SMOKE_OPUS= rc=1', out)
 
     def combined_stubs(self, claude_rc=0, approval_rc=0):
         return f'''
@@ -217,7 +246,7 @@ codex_approval_test() {{ return {approval_rc}; }}
         self.run_shell(self.combined_stubs() + 'do_with_codex_desktop')
         settings=self.home/'.claude/settings.json'
         before=settings.read_text()
-        self.assertEqual(json.loads(before)['env']['ANTHROPIC_DEFAULT_OPUS_MODEL'],'claude-opus-5-5')
+        self.assertEqual(json.loads(before)['env']['ANTHROPIC_DEFAULT_OPUS_MODEL'],'claude-opus-5-6')
         config=tomllib.loads((self.home/'.codex/config.toml').read_text())
         self.assertEqual(config['model_provider'],'copilot')
         mode=self.home/'.copilot-api/watchdog-mode'
@@ -850,6 +879,26 @@ esac
         self.assertNotIn('generateContent', calls)
         (kicks, _, _), calls = self.gemini_watchdog('gemini', 'gemini-old', '"models/gemini-4-neon"')
         self.assertEqual(kicks, ''); self.assertIn('models/gemini-4-neon:generateContent', calls)
+
+    def test_antigravity_uses_gemini_helium_when_neon_is_not_served(self):
+        # Listing order puts another Gemini first; Helium is still preferred over it.
+        self.agy_env(models='"models/gemini-4-hydrogen","models/gemini-helium"')
+        self.agy_install()
+        self.assertEqual((self.home / '.copilot-api/gemini-model').read_text().strip(), 'gemini-helium')
+        self.assertEqual(self.admin()['models'], {'defaultModelId': 'gemini-helium', 'list': [{'modelId': 'gemini-helium'}]})
+        # Neon still wins when the account serves both.
+        self.agy_env(models='"models/gemini-helium","models/gemini-4-neon"')
+        self.agy_install()
+        self.assertEqual((self.home / '.copilot-api/gemini-model').read_text().strip(), 'gemini-4-neon')
+
+    def test_watchdog_retired_neon_pin_falls_back_to_helium_first(self):
+        listed = '"models/gemini-4-carbon","models/gemini-4-hydrogen","models/gemini-helium"'
+        (kicks, _, _), calls = self.gemini_watchdog('gemini', 'gemini-4-neon', listed)
+        self.assertEqual(kicks, ''); self.assertIn('models/gemini-helium:generateContent', calls)
+        self.assertNotIn('models/gemini-4-carbon:generateContent', calls)
+        # Neither Neon nor Helium: first listed Gemini, as before.
+        (kicks, _, _), calls = self.gemini_watchdog('gemini', 'gemini-4-neon', '"models/gemini-4-carbon","models/gemini-4-hydrogen"')
+        self.assertEqual(kicks, ''); self.assertIn('models/gemini-4-carbon:generateContent', calls)
 
     # ----- interactive menu (plain `bash install.sh`) -------------------------
     def menu_run(self, text, extra='', ok=True, with_app=True):

@@ -527,3 +527,59 @@ test('Gemini routes leave /v1/models and Messages/chat paths untouched',async()=
   const up=h.upstream.at(-1);assert.equal(up.url,'/v1/chat/completions');
   assert.equal(JSON.parse(up.params.body.toString()).model,'gemini-4-neon');
 });
+
+// GitHub changelog 2026-12-21: Claude Opus 5.6 and Claude Sonnet 5.6 are GA in
+// Copilot (gradual rollout). Opus 5.6 is off by default for Business/Enterprise
+// unless an admin enables its policy, so seats can still serve only 5.5.
+test('Claude 5.6 resolves both spellings and picker suffixes when served',async()=>{
+  const h=harness([{id:'claude-opus-5.6'},{id:'claude-opus-5.5'},{id:'claude-sonnet-5.6'},{id:'claude-sonnet-5.5'}]);
+  await h.eval('refreshModels()');
+  for(const [input,want] of [['claude-opus-5-6','claude-opus-5.6'],['claude-opus-5.6','claude-opus-5.6'],['claude-opus-5-6[1m]','claude-opus-5.6'],
+      ['claude-opus-5-6-20260301','claude-opus-5.6'],['opus','claude-opus-5.6'],['claude-sonnet-5-6','claude-sonnet-5.6'],
+      ['claude-sonnet-5.6','claude-sonnet-5.6'],['sonnet','claude-sonnet-5.6'],['claude-opus-5-5','claude-opus-5.5'],['claude-sonnet-5-5','claude-sonnet-5.5']])
+    assert.equal(h.eval(`normalize(${JSON.stringify(input)})`),want,input);
+  // Dash-form upstream spelling is kept when that is what the catalog lists.
+  const d=harness([{id:'claude-opus-5-6'},{id:'claude-sonnet-5-6'}]);await d.eval('refreshModels()');
+  assert.equal(d.eval('normalize("claude-opus-5.6")'),'claude-opus-5-6');
+  assert.equal(d.eval('normalize("sonnet")'),'claude-sonnet-5-6');
+});
+test('Claude 5.6 falls back to the newest served 5.5 when the account lacks 5.6',async()=>{
+  const h=harness([{id:'claude-opus-5.5'},{id:'claude-sonnet-5.5'},{id:'claude-haiku-5.5'}]);await h.eval('refreshModels()');
+  for(const [input,want] of [['claude-opus-5-6','claude-opus-5.5'],['claude-opus-5.6','claude-opus-5.5'],['opus','claude-opus-5.5'],
+      ['claude-sonnet-5-6','claude-sonnet-5.5'],['sonnet','claude-sonnet-5.5']])
+    assert.equal(h.eval(`normalize(${JSON.stringify(input)})`),want,input);
+  // Exact mode (self-tests) never substitutes, so the smoke test sees the real 5.6 failure.
+  assert.equal(h.eval('normalize("claude-opus-5-6", true)'),'claude-opus-5.6');
+  await h.post('claude-opus-5-6','/v1/messages',{messages:[{role:'user',content:'hi'}]});
+  assert.equal(JSON.parse(h.upstream.at(-1).params.body.toString()).model,'claude-opus-5.5');
+  await h.post('claude-opus-5-6','/v1/messages',{messages:[{role:'user',content:'hi'}]},{'x-cck-exact-model':'1'});
+  assert.equal(JSON.parse(h.upstream.at(-1).params.body.toString()).model,'claude-opus-5.6');
+  // Cold start keeps 5.5 as the built-in family default (safe for seats without 5.6).
+  const cold=harness([]);
+  assert.equal(cold.eval('normalize("opus")'),'claude-opus-5.5');
+  assert.equal(cold.eval('normalize("sonnet")'),'claude-sonnet-5.5');
+});
+test('output budget for Claude 5.6 uses the built-in 64k table entry',async()=>{
+  for(const id of ['claude-opus-5.6','claude-sonnet-5.6']){
+    const h=harness([{id}]);await h.eval('refreshModels()');
+    assert.equal(h.eval(`outputCeiling(${JSON.stringify(id)})`),64000,id);
+    assert.equal(h.eval(`outputCeiling(${JSON.stringify(id.replace('.','-'))})`),64000,id);
+  }
+});
+// GitHub changelog 2026-12-18: Gemini Helium is GA in Copilot (Pro and up).
+test('Gemini preference is gemini-4-neon, then gemini-helium, then the newest gemini-*',async()=>{
+  const both=harness([{id:'gemini-helium'},{id:'gemini-4-neon'},{id:'gemini-4-carbon'}]);await both.eval('refreshModels()');
+  assert.equal(both.eval('geminiModel("gemini-3.1-pro-preview")'),'gemini-4-neon');
+  assert.equal(both.eval('geminiModel("gemini-helium")'),'gemini-helium');   // an explicit served id is kept
+  const helium=harness([{id:'gemini-4-carbon'},{id:'gemini-helium'},{id:'gemini-4-hydrogen'}]);await helium.eval('refreshModels()');
+  for(const asked of ['gemini-4-neon','gemini-3.1-pro-preview','gemini-4-neon-high'])
+    assert.equal(helium.eval(`geminiModel(${JSON.stringify(asked)})`),'gemini-helium',asked);
+  assert.equal(helium.eval('geminiModel("gemini-4-neon", true)'),'gemini-4-neon');
+  const one=JSON.parse((await helium.get('/v1beta/models/gemini-4-neon')).body);
+  assert.equal(one.version,'gemini-helium');
+  // Neither preferred model: alphabetical-last gemini-* as before.
+  const other=harness([{id:'gemini-4-carbon'},{id:'gemini-4-hydrogen'}]);await other.eval('refreshModels()');
+  assert.equal(other.eval('geminiModel("gemini-4-neon")'),'gemini-4-hydrogen');
+  // Cold start: unknown names still map to the Neon default.
+  assert.equal(harness([]).eval('geminiModel("Gemini 4 Neon (High)")'),'gemini-4-neon');
+});

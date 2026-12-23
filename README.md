@@ -22,7 +22,7 @@ What do you want to set up on GitHub Copilot?
   1) Claude Code            (the claude CLI and Claude Desktop's Claude Code)
   2) Codex CLI              (codex --profile copilot)
   3) Codex app (Desktop)    (changes your global Codex model/provider; undo: --restore-codex-desktop)
-  4) Antigravity app        (Gemini 4 Neon via Copilot; replaces Google sign-in in Antigravity until uninstall)
+  4) Antigravity app        (Gemini 4 Neon, or Gemini Helium, via Copilot; replaces Google sign-in in Antigravity until uninstall)
 
 Pick one or more by number, e.g. 1 3 4, then press Enter (q to quit).
 ```
@@ -58,20 +58,20 @@ the one-liner: `curl -fsSL …/install.sh | bash -s -- --with-codex`.
 | `--with-antigravity` | the Antigravity app only (writes its admin settings file; needs sudo once) |
 | `--verify` / `--uninstall` | health check / remove everything it created |
 
-## Claude Opus 5.5
+## Claude Opus 5.6
 
 The original command, without `--with-codex`, configures Claude and now targets
-Opus 5.5:
+Opus 5.6:
 
 ```sh
-claude update  # Opus 5.5 requires Claude Code 2.1.280 or newer
+claude update  # Opus 5.6 and Sonnet 5.6 require Claude Code 2.1.354 or newer
 curl -fsSL https://raw.githubusercontent.com/H1an1/copilot-claude-kit/main/install.sh | bash
 ```
 
 Restart Claude afterward. New sessions default to `opus` unless you already
 saved a model selection; use `/model opus` to switch that selection. The
 installer maps the aliases to the newest Claude models Copilot serves —
-`opus` → `claude-opus-5-5`, `sonnet` → `claude-sonnet-5-5`, `haiku` →
+`opus` → `claude-opus-5-6`, `sonnet` → `claude-sonnet-5-6`, `haiku` →
 `claude-haiku-5-5` (`ANTHROPIC_DEFAULT_{OPUS,SONNET,HAIKU}_MODEL`, plus the
 deprecated `ANTHROPIC_SMALL_FAST_MODEL` for older Claude Code) — and sets
 `ANTHROPIC_DEFAULT_MODEL=opus` without locking `ANTHROPIC_MODEL`. Other models
@@ -87,14 +87,21 @@ copilot-api loads the model list once at startup and never refreshes it, a
 retired id can stay listed after Copilot stops serving it; when Copilot rejects
 such an id with `model_not_supported`, the normalizer retries the request once
 on the newest served model of the family and skips that id for an hour. The installer
-and `--verify` explicitly test Opus 5.5 with that substitution disabled
-(`x-cck-exact-model: 1`); failure is reported, never hidden by substituting an
-older Opus. A failed Opus self-test returns a nonzero exit status
+and `--verify` explicitly test Opus 5.6 with that substitution disabled
+(`x-cck-exact-model: 1`), and if Opus 5.6 doesn't answer they test Opus 5.5 the
+same exact way, so accounts that don't serve 5.6 yet still pass and the result
+names the Opus that answered. Failure is reported, never hidden by substituting
+another Opus. A failed Opus self-test returns a nonzero exit status
 while leaving the configuration available for diagnosis. The watchdog still uses a small Haiku probe
 for general proxy health, so it does not certify Opus access.
 
-[GitHub's rollout announcement](https://github.blog/changelog/2026-09-22-claude-opus-5-5-is-now-available-in-github-copilot/)
-notes gradual availability and organization model policies. Installation
+[GitHub's 5.6 announcement](https://blog.github.com/changelog/2026-12-21-claude-opus-5-6-and-claude-sonnet-5-6-in-github-copilot/)
+notes gradual availability and organization model policies. Opus 5.6 is off by
+default for Copilot Business and Enterprise unless an admin enables its policy
+(it needs Anthropic data retention unless the enterprise has zero data
+retention). On such accounts, and while the rollout is pending, `/model opus`
+and `/model sonnet` ask for 5.6 and the normalizer serves the newest Opus or
+Sonnet the account does have, normally 5.5. Installation
 cannot grant model access to an account. Follow the
 [Claude Code version requirement](https://code.claude.com/docs/en/model-config)
 and [Opus 5.5 migration guide](https://platform.claude.com/docs/en/models/opus-5-5/migration-guide):
@@ -116,8 +123,11 @@ account's Copilot policy enables no Claude models.
 
 | Client | Copilot id | Endpoint | Notes / source |
 | --- | --- | --- | --- |
-| Claude | `claude-opus-5.5` | `/v1/messages` → `/chat/completions` | default `opus`; Pro+ and up ([changelog 2026-09-22](https://github.blog/changelog/2026-09-22-claude-opus-5-5-is-now-available-in-github-copilot/)) |
-| Claude | `claude-sonnet-5.5` | same | default `sonnet` ([changelog 2026-09-28](https://github.blog/changelog/2026-09-28-claude-sonnet-5-5-in-github-copilot/)) — *needs live check* |
+| Claude | `claude-opus-5.6` | `/v1/messages` → `/chat/completions` | default `opus`; Pro+/Max/Business/Enterprise, gradual rollout; off by default for Business/Enterprise without the admin policy ([changelog 2026-12-21](https://blog.github.com/changelog/2026-12-21-claude-opus-5-6-and-claude-sonnet-5-6-in-github-copilot/)) — *needs live check* |
+| Claude | `claude-sonnet-5.6` | same | default `sonnet`; Pro and up, gradual rollout ([changelog 2026-12-21](https://blog.github.com/changelog/2026-12-21-claude-opus-5-6-and-claude-sonnet-5-6-in-github-copilot/)) — *needs live check* |
+| Claude | `claude-opus-5.5` | same | fallback `opus` when 5.6 isn't served; Pro+ and up ([changelog 2026-09-22](https://github.blog/changelog/2026-09-22-claude-opus-5-5-is-now-available-in-github-copilot/)) |
+| Claude | `claude-sonnet-5.5` | same | fallback `sonnet` when 5.6 isn't served ([changelog 2026-09-28](https://github.blog/changelog/2026-09-28-claude-sonnet-5-5-in-github-copilot/)) — *needs live check* |
+| Gemini (Antigravity) | `gemini-4-neon`, `gemini-helium` | `/v1beta/models/...:generateContent` → `/chat/completions` | Antigravity default: `gemini-4-neon` if served, else `gemini-helium` ([changelog 2026-12-18](https://blog.github.com/changelog/2026-12-18-gemini-helium-in-github-copilot/)) — *needs live check* |
 | Claude | `claude-haiku-5.5` | same | default `haiku`; gradual rollout ([changelog 2026-10-07](https://github.blog/changelog/2026-10-07-claude-haiku-5-5-in-github-copilot/)) — *needs live check* |
 | Claude | `claude-fable-5.2`, `claude-fable-5.1`, `claude-fable-5` | same | admin must enable; not default-enabled — *needs live check* |
 | Claude | `claude-sonnet-5`, `claude-haiku-4.5` | same | still served; old ids keep working |
@@ -206,7 +216,7 @@ curl -fsSL https://raw.githubusercontent.com/H1an1/copilot-claude-kit/main/insta
 ```
 
 It installs the proxy, asks that person to authorize **their own** GitHub
-account once, configures Claude Code for Opus 5.5, verifies `gpt-6-astra`,
+account once, configures Claude Code for Opus 5.6, verifies `gpt-6-astra`,
 safely merges the user-level Codex configuration,
 and writes a model catalog. It also probes `gpt-6.3-astra`, `gpt-6.2-astra`, `gpt-6.2-sol`, `gpt-6.1-sol`, `gpt-6.1-terra`, `gpt-6-sol`,
 `gpt-6-luna`, `gpt-5.6-sol`, `gpt-5.6-sol-fast`, `gpt-5.6-luna`, and
@@ -288,7 +298,7 @@ untouched — it's a `--profile` overlay.
 > compliance risk, not just a possible ban. Only enable it if that's acceptable
 > for your context.
 
-## Antigravity (optional — Gemini 4 Neon via Copilot)
+## Antigravity (optional — Gemini 4 Neon or Gemini Helium via Copilot)
 
 Pick **4** in the menu, or run:
 
@@ -307,6 +317,14 @@ file is merged, not replaced, and its original is kept as
 `admin_settings.json.cck-backup`. It never touches `~/.claude` or `~/.codex`. If
 the `agy` CLI is on your `PATH` it also writes an optional
 `~/.local/bin/agy-copilot`; `--verify` checks the file and a Gemini round trip.
+
+The Gemini model is picked from what your account serves: `gemini-4-neon` if
+listed, else `gemini-helium` ([changelog 2026-12-18](https://blog.github.com/changelog/2026-12-18-gemini-helium-in-github-copilot/),
+Pro and up), else the first Gemini model listed. Neon stays first because it is
+the higher-tier coding model. Ids Antigravity asks for that your account
+doesn't serve follow the same order in the normalizer, so an install pinned to
+`gemini-4-neon` moves to `gemini-helium` by itself if Copilot stops serving Neon
+to that account.
 
 ## Limitations
 
